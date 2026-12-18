@@ -703,9 +703,16 @@ int mm_cmd_submit_and_wait(MMContext* ctx, MMCommitTiming* timing) {
         uint64_t target = ++ctx->event_counter;
         [ctx->queue commit:cbs count:1];
         [ctx->queue signalEvent:ctx->event value:target];
+        static uint64_t spin_ns = []() -> uint64_t {
+            const char* e = getenv("SABI_SPIN_MS");
+            double ms = e ? atof(e) : 15.0;
+            if (ms < 0.0) ms = 0.0;
+            if (ms > 50.0) ms = 50.0;
+            return (uint64_t)(ms * 1000000.0);
+        }();
         uint64_t spin_start = monotonic_ns();
         while (ctx->event.signaledValue < target) {
-            if ((monotonic_ns() - spin_start) > 5000000ULL) {
+            if ((monotonic_ns() - spin_start) > spin_ns) {
                 if (![ctx->event waitUntilSignaledValue:target timeoutMS:60000]) {
                     fprintf(stderr, "[metal] FATAL: MTLSharedEvent wait timeout (60s)\n");
                     return -1;

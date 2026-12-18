@@ -9,8 +9,20 @@ cd "$DIR"
 HOST="${SABI_HOST:-${HOST:-0.0.0.0}}"
 PORT="${SABI_PORT:-${PORT:-8110}}"
 MAX_CTX="${SABI_MAX_CTX:-${MAX_CTX:-32768}}"
-MODEL_DIR="${SABI_MODEL_DIR:-${MODEL_DIR:-$HOME/models/sabicap/sabi-noema-1.5}}"
-DFLASH_DIR="${SABI_DFLASH_DIR:-${DRAFT_DIR:-$HOME/models/incoai/Qwen3.8-27B-DFlash2}}"
+detect_dir() {
+  for p in "$@"; do
+    if [[ -n "$p" && -d "$p" ]]; then echo "$p"; return 0; fi
+  done
+  echo "$1"
+}
+if [[ -n "${SABI_MODEL_DIR:-}" ]]; then MODEL_DIR="$SABI_MODEL_DIR"
+elif [[ -n "${MODEL_DIR:-}" ]]; then MODEL_DIR="$MODEL_DIR"
+else MODEL_DIR="$(detect_dir "$HOME/apps/ai/models/sabicap/sabi-noema-1.5" "/Users/Shared/ai/models/sabicap/sabi-noema-1.5" "$HOME/models/sabicap/sabi-noema-1.5")"
+fi
+if [[ -n "${SABI_DFLASH_DIR:-}" ]]; then DFLASH_DIR="$SABI_DFLASH_DIR"
+elif [[ -n "${DRAFT_DIR:-}" ]]; then DFLASH_DIR="$DRAFT_DIR"
+else DFLASH_DIR="$(detect_dir "$HOME/apps/ai/models/incoai/Qwen3.8-27B-DFlash2" "/Users/Shared/ai/models/incoai/Qwen3.8-27B-DFlash2" "$HOME/models/incoai/Qwen3.8-27B-DFlash2")"
+fi
 PYTHON_BIN="${SABI_PYTHON:-${DIR}/.venv/bin/python}"
 LOG_DIR="$DIR/logs"
 mkdir -p "$LOG_DIR"

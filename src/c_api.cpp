@@ -105,7 +105,7 @@ int32_t sabi_step_c1(void* handle, int32_t slot, int32_t rem_tokens,
     eng.forward_batch_decode(&sid, &r.cur_tok, 1u, &nxt);
     if (r.temp > 0.0f) {
         auto dist = sabi::SabiEngine::build_filtered_dist(
-            eng.last_logits(0), sabi::SabiConfig::VOCAB_SIZE, r.temp, r.top_k, r.top_p
+            eng.last_logits(0), sabi::SabiConfig::VOCAB_SIZE, r.temp, r.top_k, r.top_p, nxt
         );
         nxt = sabi::SabiEngine::sample_dist(dist, r.rng);
     }
@@ -160,7 +160,7 @@ int32_t sabi_step_batch(void* handle, const int32_t* slot_ids, int32_t B,
         int32_t nxt = argmax_ids[i];
         if (r.temp > 0.0f) {
             auto dist = sabi::SabiEngine::build_filtered_dist(
-                eng.last_logits((uint32_t)i), sabi::SabiConfig::VOCAB_SIZE, r.temp, r.top_k, r.top_p
+                eng.last_logits((uint32_t)i), sabi::SabiConfig::VOCAB_SIZE, r.temp, r.top_k, r.top_p, argmax_ids[i]
             );
             nxt = sabi::SabiEngine::sample_dist(dist, r.rng);
         }
