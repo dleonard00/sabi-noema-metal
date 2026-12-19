@@ -199,7 +199,7 @@ class Scheduler:
 
     def _run_loop(self):
         active: Dict[int, ActiveReq] = {}
-        out_c1 = (ctypes.c_int32 * 8)()
+        out_c1 = (ctypes.c_int32 * 16)()
         cnt_c1 = ctypes.c_int32(0)
         slot_arr = (ctypes.c_int32 * self.MAX_SLOTS)()
         out_batch = (ctypes.c_int32 * (self.MAX_SLOTS * 8))()
