@@ -316,6 +316,64 @@ kernel void gemv_bf16_gu_silu_mb(
     }
 }
 
+// Move 37 R7: Dedicated Zero-Spill Scalar-Accumulator Fused Gate+Up+SiLU for B==8 (no switch(1..8) register bloat!)
+kernel void gemv_bf16_gu_silu_mb8(
+    device const bfloat* X  [[buffer(0)]],
+    device const bfloat* Wg [[buffer(1)]],
+    device const bfloat* Wu [[buffer(2)]],
+    device bfloat* Y        [[buffer(3)]],
+    constant Bf16GemvParams& p [[buffer(4)]],
+    uint2 tgid              [[threadgroup_position_in_grid]],
+    uint sg                 [[simdgroup_index_in_threadgroup]],
+    uint lane               [[thread_index_in_simdgroup]]
+) {
+    uint num_tiles = (p.N + 3u) >> 2;
+    uint r = stripe_tile_id(tgid.x, num_tiles) * 4u + sg;
+    uint b0 = tgid.y * 8u;
+    if (r >= p.N || b0 >= p.B) return;
+
+    device const ulong2* wgp = (device const ulong2*)(Wg + (uint64_t)r * p.K);
+    device const ulong2* wup = (device const ulong2*)(Wu + (uint64_t)r * p.K);
+    device const ulong2* x0p = (device const ulong2*)(X + (uint64_t)(b0 + 0u) * p.K);
+    device const ulong2* x1p = (device const ulong2*)(X + (uint64_t)(b0 + 1u) * p.K);
+    device const ulong2* x2p = (device const ulong2*)(X + (uint64_t)(b0 + 2u) * p.K);
+    device const ulong2* x3p = (device const ulong2*)(X + (uint64_t)(b0 + 3u) * p.K);
+    device const ulong2* x4p = (device const ulong2*)(X + (uint64_t)(b0 + 4u) * p.K);
+    device const ulong2* x5p = (device const ulong2*)(X + (uint64_t)(b0 + 5u) * p.K);
+    device const ulong2* x6p = (device const ulong2*)(X + (uint64_t)(b0 + 6u) * p.K);
+    device const ulong2* x7p = (device const ulong2*)(X + (uint64_t)(b0 + 7u) * p.K);
+
+    float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f, ag4 = 0.0f, ag5 = 0.0f, ag6 = 0.0f, ag7 = 0.0f;
+    float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f, au4 = 0.0f, au5 = 0.0f, au6 = 0.0f, au7 = 0.0f;
+
+    uint K8 = p.K >> 3;
+    for (uint k = lane; k < K8; k += 32u) {
+        ulong2 gr = wgp[k], ur = wup[k];
+        float4 g0 = float4(as_type<bfloat4>(gr.x)), g1 = float4(as_type<bfloat4>(gr.y));
+        float4 u0 = float4(as_type<bfloat4>(ur.x)), u1 = float4(as_type<bfloat4>(ur.y));
+        ulong2 xr; float4 xa, xb;
+        xr = x0p[k]; xa = float4(as_type<bfloat4>(xr.x)); xb = float4(as_type<bfloat4>(xr.y)); ag0 += dot(g0, xa) + dot(g1, xb); au0 += dot(u0, xa) + dot(u1, xb);
+        xr = x1p[k]; xa = float4(as_type<bfloat4>(xr.x)); xb = float4(as_type<bfloat4>(xr.y)); ag1 += dot(g0, xa) + dot(g1, xb); au1 += dot(u0, xa) + dot(u1, xb);
+        xr = x2p[k]; xa = float4(as_type<bfloat4>(xr.x)); xb = float4(as_type<bfloat4>(xr.y)); ag2 += dot(g0, xa) + dot(g1, xb); au2 += dot(u0, xa) + dot(u1, xb);
+        xr = x3p[k]; xa = float4(as_type<bfloat4>(xr.x)); xb = float4(as_type<bfloat4>(xr.y)); ag3 += dot(g0, xa) + dot(g1, xb); au3 += dot(u0, xa) + dot(u1, xb);
+        xr = x4p[k]; xa = float4(as_type<bfloat4>(xr.x)); xb = float4(as_type<bfloat4>(xr.y)); ag4 += dot(g0, xa) + dot(g1, xb); au4 += dot(u0, xa) + dot(u1, xb);
+        xr = x5p[k]; xa = float4(as_type<bfloat4>(xr.x)); xb = float4(as_type<bfloat4>(xr.y)); ag5 += dot(g0, xa) + dot(g1, xb); au5 += dot(u0, xa) + dot(u1, xb);
+        xr = x6p[k]; xa = float4(as_type<bfloat4>(xr.x)); xb = float4(as_type<bfloat4>(xr.y)); ag6 += dot(g0, xa) + dot(g1, xb); au6 += dot(u0, xa) + dot(u1, xb);
+        xr = x7p[k]; xa = float4(as_type<bfloat4>(xr.x)); xb = float4(as_type<bfloat4>(xr.y)); ag7 += dot(g0, xa) + dot(g1, xb); au7 += dot(u0, xa) + dot(u1, xb);
+    }
+
+    float g_s[8] = { (float)(bfloat)simd_sum(ag0), (float)(bfloat)simd_sum(ag1), (float)(bfloat)simd_sum(ag2), (float)(bfloat)simd_sum(ag3),
+                     (float)(bfloat)simd_sum(ag4), (float)(bfloat)simd_sum(ag5), (float)(bfloat)simd_sum(ag6), (float)(bfloat)simd_sum(ag7) };
+    float u_s[8] = { (float)(bfloat)simd_sum(au0), (float)(bfloat)simd_sum(au1), (float)(bfloat)simd_sum(au2), (float)(bfloat)simd_sum(au3),
+                     (float)(bfloat)simd_sum(au4), (float)(bfloat)simd_sum(au5), (float)(bfloat)simd_sum(au6), (float)(bfloat)simd_sum(au7) };
+    if (lane == 0u) {
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 8u; ++i) {
+            Y[(uint64_t)(b0 + i) * p.N + r] = (bfloat)(silu_f32(g_s[i]) * u_s[i]);
+        }
+    }
+}
+
 // Move 37 R3: Zero-Barrier 1-row/SG BF16 GEMV for B=16 (16 FP32 accs, 0 TG mem, 0 barriers, ~550 GB/s!)
 template <uint NB>
 inline void gemv_bf16_mb_1r(
@@ -631,6 +689,11 @@ kernel void gemm_bf16_dir_sk_m8_n16(device bfloat* A [[buffer(0)]], device bfloa
 kernel void gemm_bf16_dir_sk_m8_n32(device bfloat* A [[buffer(0)]], device bfloat* B [[buffer(1)]],
     device float* Cpart [[buffer(2)]], constant Bf16NaxParams& p [[buffer(3)]], uint3 tgid [[threadgroup_position_in_grid]]) {
     gemm_bf16_dir_sk_impl<8, 32, 4>(A, B, Cpart, p, tgid);
+}
+// Move 37 R7: 0-KB Direct-Device Split-K BM=64 BF16 NAX for c5..c8 B=33..64!
+kernel void gemm_bf16_dir_sk_m64_n32(device bfloat* A [[buffer(0)]], device bfloat* B [[buffer(1)]],
+    device float* Cpart [[buffer(2)]], constant Bf16NaxParams& p [[buffer(3)]], uint3 tgid [[threadgroup_position_in_grid]]) {
+    gemm_bf16_dir_sk_impl<64, 32, 4>(A, B, Cpart, p, tgid);
 }
 
 // Move 37 R3: Coalesced 256B-burst 4-SG BF16 NAX (direct tA + 8 KB smB, BN=32, BK=128 -> 2x occupancy + 4x fewer barriers!)
@@ -1832,6 +1895,12 @@ kernel void gemm_q4_bn32_bk128_m32(device bfloat* A [[buffer(0)]], device const 
     constant Q8GemvParams& p [[buffer(5)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup bfloat smW[4096]; gemm_q4_bn32_bk128_impl<32>(A, W, S, aux, C, p, smW, tgid, tid);
 }
+// Move 37 R7: Single-Tile BM=64 Q4_0 NAX (cuts c5..c8 DFlash2 draft & lm_head weight reads 2x -> 1x!)
+kernel void gemm_q4_bn32_bk128_m64(device bfloat* A [[buffer(0)]], device const uchar* W [[buffer(1)]],
+    device const half* S [[buffer(2)]], device const bfloat* aux [[buffer(3)]], device void* C [[buffer(4)]],
+    constant Q8GemvParams& p [[buffer(5)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup bfloat smW[4096]; gemm_q4_bn32_bk128_impl<64>(A, W, S, aux, C, p, smW, tgid, tid);
+}
 
 template <int BM>
 inline void gemm_q4_bn32_bk128_sk_impl(
@@ -1906,6 +1975,11 @@ kernel void gemm_q4_bn32_bk128_sk_m32(device bfloat* A [[buffer(0)]], device con
     device const half* S [[buffer(2)]], device float* C_part [[buffer(3)]], constant Bf16NaxParams& p [[buffer(4)]],
     uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup bfloat smW[4096]; gemm_q4_bn32_bk128_sk_impl<32>(A, W, S, C_part, p, smW, tgid, tid);
+}
+kernel void gemm_q4_bn32_bk128_sk_m64(device bfloat* A [[buffer(0)]], device const uchar* W [[buffer(1)]],
+    device const half* S [[buffer(2)]], device float* C_part [[buffer(3)]], constant Bf16NaxParams& p [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup bfloat smW[4096]; gemm_q4_bn32_bk128_sk_impl<64>(A, W, S, C_part, p, smW, tgid, tid);
 }
 
 // ============================================================================
@@ -3078,6 +3152,124 @@ kernel void fa_gqa_prefill_nax_gate(
     }
 }
 
+// Move 37 R7: Zero-Spill 8-SG BQ=32 BK=128 2-Barrier fast::exp2 NAX FlashAttention-2 (24.4 KB TG mem, 2x fewer K-tiles/barriers, alpha==1 skip!)
+// Grid = (24, ceil(B / 32)), TG = (256)
+[[max_total_threads_per_threadgroup(256)]]
+kernel void fa_gqa_prefill_nax_bk128_8sg(
+    device bfloat* q_hm            [[buffer(0)]], // [24, B, 256]
+    device const bfloat* gate_in   [[buffer(1)]], // [B, 24, 256]
+    device bfloat* k_cache         [[buffer(2)]], // [MAX_SLOTS, 4, max_ctx, 256]
+    device bfloat* v_cache         [[buffer(3)]], // [MAX_SLOTS, 4, max_ctx, 256]
+    device bfloat* out             [[buffer(4)]], // [B, 24, 256]
+    constant FaAttnParams& p       [[buffer(5)]],
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_index_in_threadgroup]],
+    uint sg                        [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]]
+) {
+    uint h = tgid.x;
+    uint qb0 = tgid.y * 32u;
+    if (h >= p.q_heads || qb0 >= p.B) return;
+    uint q_cnt = min(32u, p.B - qb0);
+    uint kvh = h / (p.q_heads / p.kv_heads);
+
+    threadgroup float  smS[32][128]; // 16 KB
+    threadgroup bfloat smP[32][128]; //  8 KB -> 24.4 KB total!
+    threadgroup float  sm_m[32], sm_l[32], sm_alpha[32];
+    if (tid < 32u) { sm_m[tid] = -INFINITY; sm_l[tid] = 0.0f; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint kv_end = p.start_pos + qb0 + q_cnt;
+    device bfloat* q_base = q_hm + (uint64_t)h * p.B * 256u;
+    device bfloat* k_base = k_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 256u;
+    device bfloat* v_base = v_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 256u;
+
+    auto tQ = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(q_base, dextents<int32_t, 2>(256, (int32_t)p.B));
+    auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_base, dextents<int32_t, 2>(256, (int32_t)kv_end));
+    auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_base, dextents<int32_t, 2>(256, (int32_t)kv_end));
+    auto tP = tensor<threadgroup bfloat, extents<int32_t, 128, 32>, tensor_inline>(&smP[0][0], extents<int32_t, 128, 32>());
+
+    constexpr auto descQK = matmul2d_descriptor(32, 128, 256, false, true, false);
+    matmul2d<descQK, execution_simdgroups<8>> opQK;
+    constexpr auto descPV = matmul2d_descriptor(32, 128, 128, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descPV, execution_simdgroups<8>> opPV;
+
+    auto mQ = tQ.slice(0, (int32_t)qb0);
+    auto cO0 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(0, 0)), float>();
+    auto cO1 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(128, 0)), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cO0.get_capacity(); ++i) if (cO0.is_valid_element(i)) { cO0[i] = 0.0f; cO1[i] = 0.0f; }
+
+    const float sc_log2 = p.scale * 1.4426950408889634f;
+    for (uint k0 = 0u; k0 < kv_end; k0 += 128u) {
+        uint k_cnt = min(128u, kv_end - k0);
+        auto mK = tK.slice(0, (int32_t)k0);
+        auto cS = opQK.get_destination_cooperative_tensor<decltype(mQ), decltype(mK), float>();
+        opQK.run(mQ, mK, cS);
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cS.get_capacity(); ++i) {
+            if (cS.is_valid_element(i)) {
+                auto idx = cS.get_multidimensional_index(i);
+                smS[(uint)idx[1]][(uint)idx[0]] = cS[i] * sc_log2;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint rr = sg; rr < 32u; rr += 8u) {
+            uint qpos = p.start_pos + qb0 + rr;
+            uint c0 = lane, c1 = lane + 32u, c2 = lane + 64u, c3 = lane + 96u;
+            bool v0 = (rr < q_cnt) && (c0 < k_cnt) && (k0 + c0 <= qpos);
+            bool v1 = (rr < q_cnt) && (c1 < k_cnt) && (k0 + c1 <= qpos);
+            bool v2 = (rr < q_cnt) && (c2 < k_cnt) && (k0 + c2 <= qpos);
+            bool v3 = (rr < q_cnt) && (c3 < k_cnt) && (k0 + c3 <= qpos);
+            float s0 = v0 ? smS[rr][c0] : -INFINITY;
+            float s1 = v1 ? smS[rr][c1] : -INFINITY;
+            float s2 = v2 ? smS[rr][c2] : -INFINITY;
+            float s3 = v3 ? smS[rr][c3] : -INFINITY;
+            float rm = simd_max(max(max(s0, s1), max(s2, s3)));
+            float mo = sm_m[rr], mn = max(mo, rm);
+            float alpha = (mo == -INFINITY) ? 0.0f : ((mo == mn) ? 1.0f : metal::fast::exp2(mo - mn));
+            float p0 = v0 ? metal::fast::exp2(s0 - mn) : 0.0f;
+            float p1 = v1 ? metal::fast::exp2(s1 - mn) : 0.0f;
+            float p2 = v2 ? metal::fast::exp2(s2 - mn) : 0.0f;
+            float p3 = v3 ? metal::fast::exp2(s3 - mn) : 0.0f;
+            float ps = simd_sum((p0 + p1) + (p2 + p3));
+            smP[rr][c0] = (bfloat)p0; smP[rr][c1] = (bfloat)p1;
+            smP[rr][c2] = (bfloat)p2; smP[rr][c3] = (bfloat)p3;
+            if (lane == 0u) { sm_alpha[rr] = alpha; sm_l[rr] = sm_l[rr] * alpha + ps; sm_m[rr] = mn; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cO0.get_capacity(); ++i) {
+            if (cO0.is_valid_element(i)) {
+                auto idx = cO0.get_multidimensional_index(i);
+                float a = sm_alpha[(uint)idx[1]];
+                if (a != 1.0f) { cO0[i] *= a; cO1[i] *= a; }
+            }
+        }
+        auto mV0 = tV.slice(0,   (int32_t)k0);
+        auto mV1 = tV.slice(128, (int32_t)k0);
+        opPV.run(tP, mV0, cO0);
+        opPV.run(tP, mV1, cO1);
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cO0.get_capacity(); ++i) {
+        if (cO0.is_valid_element(i)) {
+            auto idx = cO0.get_multidimensional_index(i);
+            uint col = (uint)idx[0], rr = (uint)idx[1];
+            if (rr < q_cnt && col < 128u) {
+                float inv_l = (sm_l[rr] > 0.0f) ? (1.0f / sm_l[rr]) : 0.0f;
+                uint64_t off0 = ((uint64_t)(qb0 + rr) * p.q_heads + h) * 256u + col;
+                uint64_t off1 = off0 + 128u;
+                out[off0] = (bfloat)(cO0[i] * inv_l * sigmoid_f32((float)gate_in[off0]));
+                out[off1] = (bfloat)(cO1[i] * inv_l * sigmoid_f32((float)gate_in[off1]));
+            }
+        }
+    }
+}
+
 // ============================================================================
 
 // Move 37 R6: 12.4 KB 4-SG GQA-6 Grouped BK=64 2-Barrier NAX FlashAttention-2 (30 Q rows, 6x fewer K/V loads, 2 TGs/core!)
@@ -3210,7 +3402,6 @@ kernel void fa_gqa_prefill_nax_gqa30_bk64_2b(
     }
 }
 
-// 7. Exact LoopRes R=2 Depth-Attention Router Kernels (FP32 exact!)
 // ============================================================================
 
 struct LoopResKeyNormParams { uint32_t B, H, slot_idx; uint32_t max_B; float eps; };
