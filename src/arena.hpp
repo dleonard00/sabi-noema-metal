@@ -120,6 +120,8 @@ public:
 
     // Commit residency set AND fault every 16 KiB page from the GPU in UltraFusion striped order
     // BEFORE CPU pread touches the pages (prevents single-die NUMA bias on 19x 16 GiB slabs!).
+    void commit_lazy() { mm_residency_commit(ctx_); }
+
     void commit_and_first_touch(MMPipeline* first_touch_pso) {
         mm_residency_commit(ctx_);
         if (!first_touch_pso || slabs_.empty()) return;

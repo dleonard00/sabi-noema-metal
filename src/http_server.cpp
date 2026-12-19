@@ -382,6 +382,8 @@ public:
     std::vector<uint32_t> free_slots;
     std::thread worker_thread;
 
+    std::atomic<uint32_t> inflight_tok{0};
+    std::atomic<uint32_t> open_conns{0};
     std::atomic<uint64_t> st_cycles{0}, st_proposed{0}, st_accepted{0}, st_emitted{0};
 
     void start(SabiEngine* e, uint32_t slots) {
@@ -468,9 +470,8 @@ public:
     }
 
     void admit_pending() {
-        bool burst_start = active.empty();
         while (!free_slots.empty()) {
-            std::shared_ptr<GenRequest> req;
+            std::vector<std::shared_ptr<GenRequest>> to_admit;
             {
                 std::unique_lock<std::mutex> lk(pend_mu);
                 if (active.empty()) {
@@ -492,63 +493,152 @@ public:
                             });
                         }
                     }
-                } else if (pending.empty() && burst_start && active.size() >= 2) {
-                    pend_cv.wait_for(lk, std::chrono::milliseconds(2), [&]() {
-                        return !pending.empty() || stop_flag.load();
-                    });
                 }
                 if (stop_flag.load()) return;
                 if (pending.empty()) break;
-                req = pending.front();
-                pending.pop_front();
+
+                // Zero-penalty burst coalescing: 0.00ms on c1 (open_conns<=1 & inflight_tok==0); packs c2..c8 bursts!
+                uint32_t oc = open_conns.load(std::memory_order_acquire);
+                uint32_t target_bat = std::min((uint32_t)free_slots.size(), std::max(oc, 1u));
+                if (pending.size() < free_slots.size() &&
+                    (inflight_tok.load(std::memory_order_acquire) > 0u || (active.empty() && pending.size() < target_bat))) {
+                    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(
+                        inflight_tok.load(std::memory_order_acquire) > 0u ? 28 : 4);
+                    while (!stop_flag.load() && pending.size() < free_slots.size()) {
+                        uint32_t itok = inflight_tok.load(std::memory_order_acquire);
+                        uint32_t cur_oc = open_conns.load(std::memory_order_acquire);
+                        uint32_t cur_tgt = std::min((uint32_t)free_slots.size(), std::max(cur_oc, 1u));
+                        if (itok == 0u && pending.size() >= cur_tgt) break;
+                        if (pend_cv.wait_until(lk, deadline) == std::cv_status::timeout) break;
+                    }
+                }
+                if (stop_flag.load()) return;
+                while (!pending.empty() && to_admit.size() < free_slots.size()) {
+                    auto req = pending.front();
+                    pending.pop_front();
+                    if (!req->cancelled.load(std::memory_order_relaxed)) to_admit.push_back(std::move(req));
+                }
             }
-            if (req->cancelled.load(std::memory_order_relaxed)) continue;
+            if (to_admit.empty()) break;
 
-            uint32_t sid = free_slots.front();
-            free_slots.erase(free_slots.begin());
-
-            uint32_t plen = (uint32_t)req->prompt_ids.size();
-            if (plen == 0 || plen >= eng->max_ctx()) {
-                StreamEvent done;
-                done.type = StreamEvent::DONE;
-                done.prompt_tokens = plen;
-                req->push_event(done);
-                free_slots.push_back(sid);
-                continue;
+            std::vector<std::shared_ptr<GenRequest>> bat_reqs;
+            std::vector<std::shared_ptr<GenRequest>> single_reqs;
+            uint32_t bat_toks = 0u;
+            for (auto& req : to_admit) {
+                uint32_t plen = (uint32_t)req->prompt_ids.size();
+                if (plen == 0 || plen >= eng->max_ctx()) {
+                    StreamEvent done;
+                    done.type = StreamEvent::DONE;
+                    done.prompt_tokens = plen;
+                    req->push_event(done);
+                    continue;
+                }
+                if (plen <= 256u && bat_toks + plen <= SabiEngine::PREFILL_CHUNK && !eng->has_prefix_hit(req->prompt_ids)) {
+                    bat_reqs.push_back(std::move(req));
+                    bat_toks += plen;
+                } else {
+                    single_reqs.push_back(std::move(req));
+                }
+            }
+            if (bat_reqs.size() == 1u) {
+                single_reqs.insert(single_reqs.begin(), std::move(bat_reqs[0]));
+                bat_reqs.clear();
             }
 
-            auto& r = rt[sid];
-            r.active = true;
-            r.temp = req->temperature;
-            r.top_k = req->top_k;
-            r.top_p = req->top_p;
-            r.rng = req->seed ? req->seed : (0x9E3779B97F4A7C15ull ^ (uint64_t)plen);
+            if (bat_reqs.size() >= 2u) {
+                uint32_t n_bat = (uint32_t)bat_reqs.size();
+                int32_t  sids[SabiEngine::MAX_SLOTS];
+                float    temps[SabiEngine::MAX_SLOTS];
+                int32_t  top_ks[SabiEngine::MAX_SLOTS];
+                float    top_ps[SabiEngine::MAX_SLOTS];
+                uint64_t rngs[SabiEngine::MAX_SLOTS];
+                int32_t  first_toks[SabiEngine::MAX_SLOTS];
+                std::vector<const std::vector<int32_t>*> prompts(n_bat);
+                std::vector<ActiveSlot> sls(n_bat);
 
-            uint32_t cached = 0;
-            double pf_ms = 0.0;
-            int32_t first_tok = eng->prefill_slot_cached(
-                (int)sid, req->prompt_ids, eng->dflash_enabled(),
-                r.temp, r.top_k, r.top_p, r.rng, &cached, &pf_ms
-            );
-            r.cur_tok = first_tok;
+                for (uint32_t i = 0; i < n_bat; ++i) {
+                    uint32_t sid = free_slots.front();
+                    free_slots.erase(free_slots.begin());
+                    auto& req = bat_reqs[i];
+                    uint32_t plen = (uint32_t)req->prompt_ids.size();
+                    auto& r = rt[sid];
+                    r.active = true;
+                    r.temp = req->temperature;
+                    r.top_k = req->top_k;
+                    r.top_p = req->top_p;
+                    r.rng = req->seed ? req->seed : (0x9E3779B97F4A7C15ull ^ (uint64_t)plen);
 
-            ActiveSlot sl;
-            sl.slot_id = sid;
-            sl.req = req;
-            sl.prompt_tokens = plen;
-            sl.cached_tokens = cached;
+                    ActiveSlot& sl = sls[i];
+                    sl.slot_id = sid;
+                    sl.req = req;
+                    sl.prompt_tokens = plen;
+                    sl.cached_tokens = 0;
 
-            // Emit first token to SSE stream BEFORE prefix snapshot save (0ms added to TTFT!)
-            bool done_now = handle_tokens(sl, &first_tok, 1);
-            if (plen >= 128u) {
-                eng->commit_pending_prefix_snapshot((int)sid);
+                    sids[i] = (int32_t)sid;
+                    prompts[i] = &req->prompt_ids;
+                    temps[i] = r.temp;
+                    top_ks[i] = r.top_k;
+                    top_ps[i] = r.top_p;
+                    rngs[i] = r.rng;
+                }
+
+                eng->prefill_batch_cold(sids, prompts, eng->dflash_enabled(), temps, top_ks, top_ps, rngs, first_toks);
+
+                std::vector<uint32_t> snap_sids;
+                for (uint32_t i = 0; i < n_bat; ++i) {
+                    ActiveSlot& sl = sls[i];
+                    uint32_t sid = sl.slot_id;
+                    rt[sid].rng = rngs[i];
+                    rt[sid].cur_tok = first_toks[i];
+                    bool done_now = handle_tokens(sl, &first_toks[i], 1);
+                    if (sl.prompt_tokens >= 128u) snap_sids.push_back(sid);
+                    if (done_now) {
+                        rt[sid].active = false;
+                        free_slots.push_back(sid);
+                    } else {
+                        active[sid] = std::move(sl);
+                    }
+                }
+                for (uint32_t sid : snap_sids) eng->commit_pending_prefix_snapshot((int)sid);
+                sync_stats();
             }
-            sync_stats();
-            if (done_now) {
-                r.active = false;
-                free_slots.push_back(sid);
-            } else {
-                active[sid] = std::move(sl);
+
+            for (auto& req : single_reqs) {
+                uint32_t sid = free_slots.front();
+                free_slots.erase(free_slots.begin());
+                uint32_t plen = (uint32_t)req->prompt_ids.size();
+                auto& r = rt[sid];
+                r.active = true;
+                r.temp = req->temperature;
+                r.top_k = req->top_k;
+                r.top_p = req->top_p;
+                r.rng = req->seed ? req->seed : (0x9E3779B97F4A7C15ull ^ (uint64_t)plen);
+
+                uint32_t cached = 0;
+                double pf_ms = 0.0;
+                int32_t first_tok = eng->prefill_slot_cached(
+                    (int)sid, req->prompt_ids, eng->dflash_enabled(),
+                    r.temp, r.top_k, r.top_p, r.rng, &cached, &pf_ms
+                );
+                r.cur_tok = first_tok;
+
+                ActiveSlot sl;
+                sl.slot_id = sid;
+                sl.req = req;
+                sl.prompt_tokens = plen;
+                sl.cached_tokens = cached;
+
+                bool done_now = handle_tokens(sl, &first_tok, 1);
+                if (plen >= 128u) {
+                    eng->commit_pending_prefix_snapshot((int)sid);
+                }
+                sync_stats();
+                if (done_now) {
+                    r.active = false;
+                    free_slots.push_back(sid);
+                } else {
+                    active[sid] = std::move(sl);
+                }
             }
         }
     }
@@ -897,8 +987,15 @@ static std::string make_models_json(ServerCtx* sc) {
     return std::string(buf);
 }
 
+struct TokGuard {
+    std::atomic<uint32_t>& cnt;
+    explicit TokGuard(std::atomic<uint32_t>& c) : cnt(c) { cnt.fetch_add(1u, std::memory_order_acq_rel); }
+    ~TokGuard() { cnt.fetch_sub(1u, std::memory_order_acq_rel); }
+};
+
 static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
-    ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "openai");
+    ParsedPrompt pp;
+    { TokGuard tg(sc->worker->inflight_tok); pp = sc->tok_client->parse_and_tokenize(req.body, "openai"); }
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
@@ -1060,7 +1157,8 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
 }
 
 static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& req) {
-    ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "completions");
+    ParsedPrompt pp;
+    { TokGuard tg(sc->worker->inflight_tok); pp = sc->tok_client->parse_and_tokenize(req.body, "completions"); }
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
@@ -1186,7 +1284,8 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
 }
 
 static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& req) {
-    ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "anthropic");
+    ParsedPrompt pp;
+    { TokGuard tg(sc->worker->inflight_tok); pp = sc->tok_client->parse_and_tokenize(req.body, "anthropic"); }
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
@@ -1346,6 +1445,7 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
 }
 
 static void handle_client(int fd, ServerCtx* sc) {
+    TokGuard conn_guard(sc->worker->open_conns);
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     std::string rbuf;
@@ -1426,20 +1526,23 @@ int main(int argc, char** argv) {
     // Parallel Cold-Start: BPE detokenizer + prompt tokenizer_helper.py CONCURRENTLY with Metal engine load!
     BpeDetokenizer detok;
     TokenizerClient tok_client;
-    std::atomic<bool> tok_ok{false};
+    std::atomic<bool> detok_ok{false}, tok_ok{false};
     std::string py_bin = getenv("SABI_PYTHON") ? getenv("SABI_PYTHON") : (repo_dir + "/.venv/bin/python");
     if (access(py_bin.c_str(), X_OK) != 0) py_bin = "/usr/bin/python3";
     std::string helper_py = repo_dir + "/tokenizer_helper.py";
 
-    std::thread tok_init_thr([&]() {
-        bool ok1 = detok.load(model_dir + "/tokenizer.json", SabiConfig::VOCAB_SIZE);
-        bool ok2 = ok1 && tok_client.start(py_bin, helper_py, model_dir);
-        tok_ok.store(ok2);
+    std::thread detok_thr([&]() {
+        detok_ok.store(detok.load(model_dir + "/tokenizer.json", SabiConfig::VOCAB_SIZE));
+    });
+    std::thread tok_thr([&]() {
+        tok_ok.store(tok_client.start(py_bin, helper_py, model_dir));
     });
 
     SabiEngine eng;
     bool eng_ok = eng.init(model_dir, shader_path, eff_df, max_ctx, slots);
-    tok_init_thr.join();
+    detok_thr.join();
+    tok_thr.join();
+    tok_ok.store(detok_ok.load() && tok_ok.load());
 
     if (!eng_ok) {
         fprintf(stderr, "[sabi-http] FATAL: engine init failed\n");

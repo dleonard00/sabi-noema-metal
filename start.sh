@@ -46,6 +46,8 @@ Environment variables:
   HOST / SABI_HOST              Bind host (default: 0.0.0.0)
   PORT / SABI_PORT              Bind port (default: 8110)
   MAX_CTX / SABI_MAX_CTX        Max context per slot (default: 32768)
+  SABI_SLOTS                    Concurrent request slots 1..8 (default: 8; lazy GPU-demand KV)
+  SABI_FA_PF_MODE               FA prefill kernel 0=nax_gate (default), 1=gqa30_bk64_2b
   SABI_MAX_TREE_BR              Max speculative tree branches 1..4 (default: 4)
   SABI_DFLASH_TAU               DFlash2 early-exit threshold (default: 0.0)
   SABI_DF_TAP_PASS              LoopRes hidden-state tap pass 1 or 2 (default: 2)
@@ -102,7 +104,7 @@ cmd_start() {
   if url_ready; then echo "sabi-noema-metal already running at ${URL}"; return 0; fi
   ensure_env
   build_cmd "$@"
-  nohup "${CMD[@]}" </dev/null >>"$LOG_FILE" 2>&1 &
+  nohup caffeinate -dims "${CMD[@]}" </dev/null >>"$LOG_FILE" 2>&1 &
   echo $! >"$PID_FILE"
   for _ in $(seq 1 120); do
     if url_ready; then echo "sabi-noema-metal ready at ${URL}"; return 0; fi
