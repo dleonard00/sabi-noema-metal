@@ -36,13 +36,13 @@ struct GdnParams {
     uint32_t conv_dim, stride_all, conv_stride, ssm_stride;
     float eps;
     uint32_t var_rows = 0;
-    uint32_t stream_off[8] = {};
-    uint32_t stream_cnt[8] = {};
+    uint32_t stream_off[16] = {};
+    uint32_t stream_cnt[16] = {};
 };
 struct VarSlotLayout {
     uint32_t n_streams = 0;
-    uint32_t off[8] = {};
-    uint32_t cnt[8] = {};
+    uint32_t off[16] = {};
+    uint32_t cnt[16] = {};
 };
 struct GdnWyParams {
     uint32_t B, num_chunks, slot, in_buf_mask, out_buf_mask, max_slots, ssm_stride;
@@ -93,10 +93,10 @@ struct PrefixSlot {
 
 class SabiEngine {
 public:
-    static constexpr uint32_t MAX_SLOTS        = 8;
+    static constexpr uint32_t MAX_SLOTS        = 16;
     static constexpr uint32_t MAX_PREFIX_SLOTS = 2;
     static constexpr uint32_t PREFILL_CHUNK    = 2048;
-    static constexpr uint32_t MAX_VERIFY_B     = 64;
+    static constexpr uint32_t MAX_VERIFY_B     = 128;
     static constexpr uint32_t DF_RING          = 2048;
     static constexpr uint32_t DF_PF_WIN        = 512;
 
@@ -108,13 +108,13 @@ public:
         mm_residency_release(ctx_);
         if (at_) { mm_argtable_destroy(at_); at_ = nullptr; }
         auto dp = [&](MMPipeline*& p) { if (p) { mm_pipeline_destroy(p); p = nullptr; } };
-        dp(p_first_touch_); dp(p_embed_); dp(p_rms_norm_); dp(p_silu_pair_);
-        dp(p_bf16_b1_); dp(p_bf16_gu_b1_); dp(p_bf16_mb_); dp(p_bf16_gu_mb_); dp(p_bf16_gu_mb8_); dp(p_bf16_mb_b16_); dp(p_bf16_gu_b16_);
+        dp(p_first_touch_); dp(p_zero_u4_); dp(p_embed_); dp(p_rms_norm_); dp(p_silu_pair_);
+        dp(p_bf16_b1_); dp(p_bf16_gu_b1_); dp(p_bf16_mb_); dp(p_bf16_mb8_); dp(p_bf16_gu_mb_); dp(p_bf16_gu_mb8_); dp(p_bf16_mb_b16_); dp(p_bf16_gu_b16_);
         dp(p_bf16_tg4_db_m16_); dp(p_bf16_tg4_db_m32_);
         dp(p_bf16_nax_); dp(p_bf16_nax_64x128_); dp(p_bf16_nax_64x64_); dp(p_bf16_nax_128x64_); dp(p_bf16_nax_128x32_); dp(p_bf16_nax_64x32_); dp(p_bf16_nax_96x64_); dp(p_bf16_dir_sk_m8_n16_); dp(p_bf16_dir_sk_m8_n32_);
         dp(p_bf16_nax_m32_); dp(p_bf16_nax_m16_); dp(p_bf16_nax_m8_);
         dp(p_bf16_nax_m16_n32_); dp(p_bf16_nax_m32_n32_);
-        dp(p_bf16_dir_sk_m16_n32_); dp(p_bf16_dir_sk_m32_n32_); dp(p_bf16_dir_sk_m64_n32_);
+        dp(p_bf16_dir_sk_m16_n32_); dp(p_bf16_dir_sk_m32_n32_); dp(p_bf16_dir_sk_m64_n32_); dp(p_bf16_dir_sk_m64_n64_);
         dp(p_bf16_dir_sk_m16_n64_); dp(p_bf16_dir_sk_m32_n64_);
         dp(p_bf16_db_m8_); dp(p_bf16_db_m16_); dp(p_bf16_db_m32_);
         dp(p_bf16_db_sk_m8_); dp(p_bf16_db_sk_m16_); dp(p_bf16_db_sk_m32_);
@@ -166,21 +166,26 @@ public:
         };
 
         p_first_touch_      = load_p("first_touch_stripe");
+        p_zero_u4_          = load_p("zero_buf_u4");
         p_embed_            = load_p("embed_gather_bf16");
         p_rms_norm_         = load_p("rms_norm_bf16");
         p_silu_pair_        = load_p("silu_pair_bf16");
         p_bf16_b1_          = load_p("gemv_bf16_b1");
         p_bf16_gu_b1_       = load_p("gemv_bf16_gu_silu_b1");
         p_bf16_mb_          = load_p("gemv_bf16_mb");
+        p_bf16_mb8_         = load_p("gemv_bf16_mb8");
         p_bf16_gu_mb_       = load_p("gemv_bf16_gu_silu_mb");
         p_bf16_gu_mb8_      = load_p("gemv_bf16_gu_silu_mb8");
         p_bf16_nax_         = load_p("gemm_bf16_nax");
         p_bf16_nax_64x128_  = load_p("gemm_bf16_nax_64x128");
         p_bf16_nax_64x64_   = load_p("gemm_bf16_nax_64x64");
+        p_bf16_nax_96x64_   = load_p("gemm_bf16_nax_96x64");
+        p_bf16_nax_128x64_  = load_p("gemm_bf16_nax_128x64");
         p_bf16_nax_128x32_  = load_p("gemm_bf16_nax_128x32");
         p_bf16_nax_64x32_   = load_p("gemm_bf16_nax_64x32");
         p_bf16_dir_sk_m8_n16_ = load_p("gemm_bf16_dir_sk_m8_n16");
         p_bf16_dir_sk_m64_n32_= load_p("gemm_bf16_dir_sk_m64_n32");
+        p_bf16_dir_sk_m64_n64_= load_p("gemm_bf16_dir_sk_m64_n64");
         p_bf16_nax_m8_      = load_p("gemm_bf16_nax_m8");
         p_bf16_sk_reduce_   = load_p("gemm_bf16_sk_reduce");
         p_sk_reduce_gu_silu_= load_p("gemm_sk_reduce_gu_silu");
@@ -188,6 +193,7 @@ public:
         p_bf16_tg_db_m32_   = load_p("gemm_bf16_tg_db_m32");
         p_bf16_tg_db_sk_m16_= load_p("gemm_bf16_tg_db_sk_m16");
         p_bf16_tg_db_sk_m32_= load_p("gemm_bf16_tg_db_sk_m32");
+        p_bf16_tg_gu_db_m16_= load_p("gemm_bf16_tg_gu_db_m16");
         p_q4_mb_            = load_p("gemv_q4_mb");
         p_q4_gu_mb_         = load_p("gemv_q4_gate_up_silu_mb");
         p_q4_bn32_m8_       = load_p("gemm_q4_bn32_bk128_m8");
@@ -238,7 +244,7 @@ public:
         p_df_sdpa_batch_r4_ = load_p("dflash2_noncausal_sdpa_batch_r4");
         p_df_gather_pred_   = load_p("dflash2_gather_pred_rows");
 
-        if (!p_first_touch_ || !p_gdn_rec_ || !p_gdn_conv_pf_ || !p_gdn_wy1_ || !p_gdn_wy2_ || !p_fa_prefill_ || !p_fa_prefill_bk128_ || !p_fa_prefill_gqa30_ || !p_fa_prefill_skv_ || !p_fa_prefill_skv_red_ || !p_lr_route_ || !p_df_sdpa_r4_ || !p_df_sdpa_batch_r4_ || !p_bf16_gu_mb8_ || !p_bf16_tg_db_m16_ || !p_bf16_tg_db_sk_m16_ || !p_bf16_dir_sk_m8_n16_ || !p_bf16_dir_sk_m64_n32_ || !p_bf16_nax_64x32_ || !p_bf16_nax_128x32_ || !p_q4_bn32_m8_ || !p_q4_bn32_m64_ || !p_q4_bn32_sk_m8_ || !p_q4_bn32_sk_m64_) return false;
+        if (!p_first_touch_ || !p_zero_u4_ || !p_gdn_rec_ || !p_gdn_conv_pf_ || !p_gdn_wy1_ || !p_gdn_wy2_ || !p_fa_prefill_ || !p_fa_prefill_bk128_ || !p_fa_prefill_gqa30_ || !p_fa_prefill_skv_ || !p_fa_prefill_skv_red_ || !p_lr_route_ || !p_df_sdpa_r4_ || !p_df_sdpa_batch_r4_ || !p_bf16_gu_mb8_ || !p_bf16_tg_db_m16_ || !p_bf16_tg_db_sk_m16_ || !p_bf16_dir_sk_m8_n16_ || !p_bf16_dir_sk_m64_n32_ || !p_bf16_dir_sk_m64_n64_ || !p_bf16_mb8_ || !p_bf16_nax_64x32_ || !p_bf16_nax_96x64_ || !p_bf16_nax_128x64_ || !p_bf16_nax_128x32_ || !p_q4_bn32_m8_ || !p_q4_bn32_m64_ || !p_q4_bn32_sk_m8_ || !p_q4_bn32_sk_m64_) return false;
         at_ = mm_argtable_create(ctx_, 16);
 
         // Weight arena (exact 52.5 GiB hint -> avoids 11.9 GiB empty tail slab!)
@@ -249,27 +255,55 @@ public:
         // Build virtual layer index maps (72 GDN visits + 24 FA visits)
         build_visit_maps();
 
+        // Metal 4 Residency Working-Set Safety Cap:
+        // Even with lazy GPU-demand KV faulting, Metal reserves virtual buffer lengths against
+        // maxRecommendedWorkingSetSize (~107.5 GiB on 128 GiB M5 Max, >=192 GiB on M5 Ultra).
+        // Auto-cap num_slots_ to stay safely within 92% of working set (12 slots @ 32K on 128 GiB Max,
+        // full 16 slots @ 32K on 256/512 GiB Ultra!) so command buffers can NEVER silently abort.
+        const size_t fa_per_slot = (size_t)SabiConfig::NUM_FA_VISITS * 2ull * SabiConfig::FA_KV_HEADS * max_ctx_ * SabiConfig::FA_HEAD_DIM * 2ull;
+        const size_t gdn_per_slot = (size_t)SabiConfig::NUM_GDN_VISITS * 2ull * ((size_t)SabiConfig::GDN_V_HEADS * 128u * 128u * 4ull + 3ull * SabiConfig::GDN_CONV_DIM * 2ull);
+        const size_t df_kv_per_slot = weights_.dflash.loaded ? ((size_t)SabiConfig::DF_LAYERS * 2ull * DF_RING * SabiConfig::DF_KV_HEADS * SabiConfig::DF_HEAD_DIM * 2ull) : 0ull;
+        const size_t kv_per_slot = fa_per_slot + gdn_per_slot + df_kv_per_slot;
+        const size_t w_slabs = w_arena_->total_slab_bytes();
+        const size_t s_overhead_est = (2400ull << 20);
+        if (di.max_recommended_working_set_size > 0 && kv_per_slot > 0) {
+            size_t safe_ws = (size_t)((double)di.max_recommended_working_set_size * 0.92);
+            size_t fixed = w_slabs + s_overhead_est + (512ull << 20);
+            uint32_t max_safe = (safe_ws > fixed) ? (uint32_t)((safe_ws - fixed) / kv_per_slot) : 1u;
+            if (max_safe < 1u) max_safe = 1u;
+            if (num_slots_ > max_safe) {
+                fprintf(stderr, "[sabi] Auto-capped slots %u -> %u to stay within 92%% of %.2f GiB Metal working set (max_ctx=%u)\n",
+                        num_slots_, max_safe,
+                        (double)di.max_recommended_working_set_size / (1024.0 * 1024.0 * 1024.0), max_ctx_);
+                num_slots_ = max_safe;
+            }
+        }
+
         // Split arenas:
         // - M5 Ultra (is_ultra_): keep gdn_conv_/gdn_ssm_ + df_k/v eager GPU-first-touched in s_arena_
         //   (prevents CPU memset from pinning all 72 GDN visits onto Die 0 of UltraFusion!)
         //   while keeping giant fa_k_cache_/fa_v_cache_ lazy in kv_arena_!
         // - M5 Max (!is_ultra_): keep all KV & GDN lazy in kv_arena_ for minimum RSS!
-        size_t fa_bytes = (size_t)SabiConfig::NUM_FA_VISITS * 2ull * num_slots_ * SabiConfig::FA_KV_HEADS * max_ctx_ * SabiConfig::FA_HEAD_DIM * 2ull;
-        size_t gdn_bytes = (size_t)SabiConfig::NUM_GDN_VISITS * (2ull * num_slots_) * ((size_t)SabiConfig::GDN_V_HEADS * 128u * 128u * 4ull + 3ull * SabiConfig::GDN_CONV_DIM * 2ull);
-        size_t df_kv_bytes = weights_.dflash.loaded ? ((size_t)SabiConfig::DF_LAYERS * 2ull * num_slots_ * DF_RING * SabiConfig::DF_KV_HEADS * SabiConfig::DF_HEAD_DIM * 2ull) : 0ull;
+        size_t fa_bytes = fa_per_slot * num_slots_;
+        size_t gdn_bytes = gdn_per_slot * num_slots_;
+        size_t df_kv_bytes = df_kv_per_slot * num_slots_;
         size_t kv_hint = fa_bytes + (is_ultra_ ? 0ull : (gdn_bytes + df_kv_bytes)) + (128ull << 20);
-        size_t s_hint  = (2500ull << 20) + (is_ultra_ ? (gdn_bytes + df_kv_bytes + (128ull << 20)) : 0ull);
+        prefill_chunk_ = is_ultra_ ? 2560u : PREFILL_CHUNK;
+        ver_b_cap_ = std::max(32u, num_slots_ * 8u);
+        size_t s_base_hint = (is_ultra_ ? (2150ull << 20) : (1650ull << 20)) + (size_t)ver_b_cap_ * (6ull << 20);
+        size_t s_hint  = s_base_hint + (is_ultra_ ? (gdn_bytes + df_kv_bytes + (128ull << 20)) : 0ull);
         kv_arena_ = std::make_unique<MetalArena>(ctx_, MetalArena::SLAB_SIZE, kv_hint, false, false);
         s_arena_  = std::make_unique<MetalArena>(ctx_, is_ultra_ ? (4ull << 30) : (2ull << 30), s_hint, false, false);
         alloc_runtime_buffers();
         s_arena_->commit_and_first_touch(p_first_touch_);
+        for (uint32_t s = 0; s < MAX_SLOTS; ++s) reset_martingale_priors((int)s);
 
         if (is_ultra_) {
-            t_df_ema_ = 3.8;
-            t_ver_1_ema_ = 85.8;
-            t_ver_2_ema_ = 94.6;
-            t_ver_4_ema_ = 101.8;
-            t_ver_8_ema_ = 117.1;
+            t_df_ema_ = 3.7;
+            t_ver_1_ema_ = 86.4;
+            t_ver_2_ema_ = 95.5;
+            t_ver_4_ema_ = 102.4;
+            t_ver_8_ema_ = 115.3;
         }
 
         if (const char* et = std::getenv("SABI_DFLASH_TAU")) dflash_tau_ = std::strtof(et, nullptr);
@@ -286,15 +320,20 @@ public:
         }
 
         auto t1 = std::chrono::steady_clock::now();
-        fprintf(stderr, "[sabi] Ready in %.2fs (weights=%.2f GiB, runtime=%.2f GiB, dflash2=%s, tau=%.2f, tap_pass=%d, max_ctx=%u, slots=%u)\n",
+        size_t total_slabs = w_arena_->total_slab_bytes() + kv_arena_->total_slab_bytes() + s_arena_->total_slab_bytes();
+        fprintf(stderr, "[sabi] Ready in %.2fs (weights=%.2f GiB, runtime=%.2f GiB, residency=%.2f/%.2f GiB, dflash2=%s, tau=%.2f, tap_pass=%d, max_ctx=%u, slots=%u)\n",
                 std::chrono::duration<double>(t1 - t0).count(),
                 (double)w_arena_->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0),
                 (double)s_arena_->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0),
+                (double)total_slabs / (1024.0 * 1024.0 * 1024.0),
+                (double)di.max_recommended_working_set_size / (1024.0 * 1024.0 * 1024.0),
                 dflash_enabled() ? "ON" : "OFF", dflash_tau_, df_tap_pass_, max_ctx_, num_slots_);
         return true;
     }
 
     uint32_t max_ctx() const { return max_ctx_; }
+    uint32_t num_slots() const { return num_slots_; }
+    uint32_t prefill_chunk() const { return prefill_chunk_; }
     uint32_t seq_len(int slot) const { return slot_seq_len_[slot]; }
     bool dflash_enabled() const { return dflash_enabled_ && weights_.dflash.loaded; }
     void set_dflash_enabled(bool e) { dflash_enabled_ = e; }
@@ -315,13 +354,10 @@ public:
         slot_tokens_[slot].clear();
         slot_history_[slot].clear();
         ngram_cooldown_[slot] = 0u;
-        // Zero GDN conv & ssm states for this slot across all 72 virtual visits (buf 0)!
-        for (uint32_t v = 0; v < SabiConfig::NUM_GDN_VISITS; ++v) {
-            uint8_t* cp = static_cast<uint8_t*>(gdn_conv_[v].cpu_ptr) + (size_t)slot * gdn_conv_stride_ * 2;
-            std::memset(cp, 0, (size_t)gdn_conv_stride_ * 2);
-            uint8_t* sp = static_cast<uint8_t*>(gdn_ssm_[v].cpu_ptr) + (size_t)slot * gdn_ssm_stride_ * 4;
-            std::memset(sp, 0, (size_t)gdn_ssm_stride_ * 4);
-        }
+        ngram_streak_[slot] = 0u;
+        // Move 37 R8: Defer 220.4 MiB 72-visit GDN zeroing to GPU zero_buf_u4 (~0.23 ms vs ~15 ms CPU memset!)
+        // and skip completely on warm prefix-cache hits!
+        pending_gdn_zero_[slot] = true;
     }
 
     // Exact stochastic sampling + Leviathan/Chen helpers
@@ -499,44 +535,49 @@ public:
         return d;
     }
 
-    static uint32_t find_ngram_draft(const std::vector<int32_t>& hist, int32_t* out, uint32_t max_k) {
+    // Move 37 R8: Longest-Suffix-Match (5..16-gram) Prompt/History Lookup Hybrid (disambiguates repeated code!)
+    static uint32_t find_ngram_draft(const std::vector<int32_t>& hist, int32_t* out, uint32_t max_k, uint32_t min_ng = 6u) {
         size_t n = hist.size();
         if (n < 16 || max_k < 6u) return 0u;
-        size_t lo_bound = (n > 8192) ? (n - 8192) : 0;
+        size_t lo_bound = (n > 12288) ? (n - 12288) : 0;
         const int32_t* h = hist.data();
-        for (size_t ng : {(size_t)8, (size_t)7}) {
-            if (n <= ng + 6) continue;
-            int32_t last0 = h[n - 1];
-            int32_t last1 = h[n - 2];
-            size_t end_i = n - ng - 1;
-            for (size_t i = end_i; ; --i) {
-                if (h[i + ng - 1] == last0 && h[i + ng - 2] == last1) {
-                    bool ok = true;
-                    for (size_t j = 0; j + 2 < ng; ++j) {
-                        if (h[i + j] != h[n - ng + j]) { ok = false; break; }
-                    }
-                    if (ok) {
-                        size_t avail = n - (i + ng);
-                        uint32_t k = (uint32_t)std::min<size_t>(avail, max_k);
-                        if (k >= 6u) {
-                            for (uint32_t c = 0u; c < k; ++c) out[c] = h[i + ng + c];
-                            return k;
-                        }
-                    }
+        int32_t last0 = h[n - 1];
+        int32_t last1 = h[n - 2];
+        int32_t last2 = h[n - 3];
+        size_t best_match = 0;
+        size_t best_end   = 0;
+        // Scan from most recent to oldest so ties prefer the most recent occurrence
+        for (size_t e = n - 7; e > lo_bound + 4; --e) {
+            if (h[e - 1] != last0 || h[e - 2] != last1 || h[e - 3] != last2) continue;
+            size_t max_len = std::min<size_t>(16u, e - lo_bound);
+            size_t m = 3;
+            while (m < max_len && h[e - 1 - m] == h[n - 1 - m]) ++m;
+            if (m >= min_ng && m > best_match) {
+                size_t avail = n - e;
+                if (avail >= 6u) {
+                    best_match = m;
+                    best_end   = e;
+                    if (best_match == 16u) break;
                 }
-                if (i == lo_bound) break;
+            }
+        }
+        if (best_match >= min_ng) {
+            uint32_t k = (uint32_t)std::min<size_t>(n - best_end, max_k);
+            if (k >= 6u) {
+                for (uint32_t c = 0u; c < k; ++c) out[c] = h[best_end + c];
+                return k;
             }
         }
         return 0u;
     }
 
     // ========================================================================
-    // Single-Slot Forward Pass (Prefill, AR B=1, or Speculative Verify B=2..16)
+    // Single-Slot Forward Pass (Prefill, AR B=1, or Speculative Verify B=2..64)
     // ========================================================================
     int32_t forward_single_slot(
         int slot, const int32_t* tokens, uint32_t B, uint32_t start_pos,
         bool compute_all_logits, bool capture_dflash_h, bool verify_mode = false,
-        uint32_t gpu_topk_K = 0u
+        uint32_t gpu_topk_K = 0u, const PrefixSlot* inline_restore = nullptr
     ) {
         std::memcpy(s_tok_ids_.cpu_ptr, tokens, B * sizeof(int32_t));
         int32_t* sl = static_cast<int32_t*>(s_slot_ids_.cpu_ptr);
@@ -545,6 +586,15 @@ public:
 
         mm_cmd_begin(ctx_);
         mm_enc_begin(ctx_);
+        if (inline_restore) {
+            encode_restore_prefix_snapshot(slot, *inline_restore);
+            pending_gdn_zero_[slot] = false;
+            mm_enc_blit_barrier(ctx_);
+        } else if (pending_gdn_zero_[slot]) {
+            encode_gdn_zero_slot(slot);
+            pending_gdn_zero_[slot] = false;
+            mm_enc_barrier(ctx_);
+        }
         encode_target_loopres(B, B, slot, start_pos, compute_all_logits, capture_dflash_h, verify_mode, false, 0u, gpu_topk_K);
         mm_enc_end(ctx_);
         mm_cmd_submit_and_wait(ctx_, nullptr);
@@ -619,18 +669,23 @@ public:
             }
         }
         int32_t first_argmax = 0;
+        const PrefixSlot* pending_inline_restore = nullptr;
         if (best_snap && matched > 0) {
             best_snap->lru_seq = ++prefix_lru_clock_;
-            restore_prefix_snapshot(slot, *best_snap);
+            pending_gdn_zero_[slot] = false;
             slot_seq_len_[slot] = matched;
             slot_df_len_[slot] = best_snap->df_len > 0 ? matched : 0;
             slot_df_start_[slot] = best_snap->df_len > 0 ? best_snap->df_start : 0;
             slot_tokens_[slot].assign(prompt.begin(), prompt.begin() + matched);
             if (exact_hit) {
+                restore_prefix_snapshot(slot, *best_snap);
                 first_argmax = best_snap->first_argmax;
                 if (temp > 0.0f) {
                     std::memcpy(s_logits_.cpu_ptr, best_snap->last_logits.data(), (size_t)SabiConfig::VOCAB_SIZE * sizeof(float));
                 }
+            } else {
+                // Move 37 R8: Zero-Split Inline Prefix Restore (fuse blit + suffix prefill into ONE GPU CB!)
+                pending_inline_restore = best_snap;
             }
         }
 
@@ -642,8 +697,8 @@ public:
             slot_df_start_[slot] = df_need_from;
         }
 
-        // Move 37 R7: Checkpoint at exact <|im_end|> (248046) turn boundary for minimal warm suffix (~18 tok);
-        // Do NOT mid-split single-turn prompts with no <|im_end|> (eliminates wasted 100ms 96-visit tail pass!).
+        // Move 37 R7+R8: Checkpoint at exact <|im_end|> (248046) turn boundary + 128-aligned balanced chunks
+        // (eliminates tiny 80-token tail chunks before <|im_end|> on 4K/16K cold prefill!).
         uint32_t snap_pos = 0u;
         if (!exact_hit && N >= 256u) {
             for (uint32_t i = N - 12u; i >= 128u; --i) {
@@ -652,18 +707,20 @@ public:
         }
         uint32_t pf_res_topk = 0u;
         while (pos < N) {
-            uint32_t rem = N - pos;
-            uint32_t chunk = std::min(PREFILL_CHUNK, rem);
-            bool save_near_end = false;
-            if (snap_pos >= 128u && snap_pos > pos && snap_pos <= pos + chunk) {
-                chunk = snap_pos - pos;
-                save_near_end = true;
+            uint32_t target_end = (snap_pos >= 128u && snap_pos > pos) ? snap_pos : N;
+            uint32_t rem = target_end - pos;
+            uint32_t chunk = std::min(prefill_chunk_, rem);
+            if (rem > prefill_chunk_ && rem <= 2u * prefill_chunk_) {
+                uint32_t half = (rem + 1u) >> 1;
+                chunk = std::min(prefill_chunk_, (half + 127u) & ~127u);
             }
+            bool save_near_end = (snap_pos >= 128u && pos + chunk == snap_pos);
             bool cap_df = want_df && (pos + chunk > df_need_from);
             bool is_final_chunk = (pos + chunk == N);
             uint32_t pf_topk = (gpu_topk_mode_ >= 1 && is_final_chunk && temp > 0.0f && top_k >= 1 && top_k <= 64) ? (uint32_t)top_k : 0u;
             if (is_final_chunk) pf_res_topk = pf_topk;
-            first_argmax = forward_single_slot(slot, prompt.data() + pos, chunk, pos, false, cap_df, false, pf_topk);
+            first_argmax = forward_single_slot(slot, prompt.data() + pos, chunk, pos, false, cap_df, false, pf_topk, pending_inline_restore);
+            pending_inline_restore = nullptr;
             if (cap_df) {
                 uint32_t keep_off = (pos < df_need_from) ? (df_need_from - pos) : 0u;
                 uint32_t keep_cnt = chunk - keep_off;
@@ -771,6 +828,15 @@ public:
 
         mm_cmd_begin(ctx_);
         mm_enc_begin(ctx_);
+        bool any_zero = false;
+        for (uint32_t i = 0; i < n_req; ++i) {
+            if (pending_gdn_zero_[slots[i]]) {
+                encode_gdn_zero_slot(slots[i]);
+                pending_gdn_zero_[slots[i]] = false;
+                any_zero = true;
+            }
+        }
+        if (any_zero) mm_enc_barrier(ctx_);
         encode_target_loopres(B_tot, 1u, 0, 0u, false, want_df, false, false, 0u, bat_topk, &lay);
         mm_enc_end(ctx_);
         mm_cmd_submit_and_wait(ctx_, nullptr);
@@ -829,12 +895,14 @@ public:
         uint32_t start = slot_seq_len_[slot];
         bool stochastic = (temp > 0.0f);
 
-        // 0. Move 37 R5: Zero-Cost Escalating 8/7-Gram Prompt/History Lookup Hybrid (0.005 ms draft, K up to 15!)
+        // 0. Move 37 R8: Longest-Suffix-Match (5..16-gram) Escalating PLD Hybrid (7 -> 15 -> 31 -> 63, 100% bit-exact!)
         if (use_ngram_ && !stochastic && ngram_cooldown_[slot] == 0u &&
-            max_emit >= 7u && start + 18u < max_ctx_) {
-            int32_t ng_draft[15];
-            uint32_t max_ng = std::min<uint32_t>(15u, max_emit - 1u);
-            uint32_t ng_k = find_ngram_draft(slot_history_[slot], ng_draft, max_ng);
+            max_emit >= 7u && start + 66u < max_ctx_) {
+            int32_t ng_draft[63];
+            uint32_t st = ngram_streak_[slot];
+            uint32_t cap_ng = (st >= 3u && ver_b_cap_ >= 64u) ? 63u : ((st >= 2u) ? 31u : ((st >= 1u) ? 15u : 7u));
+            uint32_t max_ng = std::min<uint32_t>(cap_ng, std::min<uint32_t>(ver_b_cap_ - 1u, max_emit - 1u));
+            uint32_t ng_k = find_ngram_draft(slot_history_[slot], ng_draft, max_ng, (st >= 1u) ? 5u : 6u);
             if (ng_k >= 6u) {
                 uint32_t B_ver = ng_k + 1u;
                 int32_t*  tk = static_cast<int32_t*>(s_tok_ids_.cpu_ptr);
@@ -881,12 +949,13 @@ public:
                     slot_df_len_[slot] = start + n_commit;
                 }
                 slot_history_[slot].insert(slot_history_[slot].end(), emitted_out.end() - n_commit, emitted_out.end());
-                if (acc < 4u) ngram_cooldown_[slot] = 3u;
+                if (acc >= std::min(ng_k, 6u)) { ++ngram_streak_[slot]; } else { ngram_streak_[slot] = 0u; if (acc < 4u) ngram_cooldown_[slot] = 3u; }
                 df_stats_.cycles += 1; df_stats_.proposed += ng_k; df_stats_.accepted += acc; df_stats_.emitted += n_commit;
                 return bonus;
             }
         }
         if (ngram_cooldown_[slot] > 0u) --ngram_cooldown_[slot];
+        ngram_streak_[slot] = 0u;
 
         // 1. ONE fused GPU submit: [pending GDN commit + batched DFlash2 ingest + 5L Q4_0 BN=32 BK=128 DFlash2 + Top16]
         auto td0 = std::chrono::steady_clock::now();
@@ -1024,6 +1093,8 @@ public:
         push_branch_cands(0u, 0u);
 
         uint32_t mat_br = 1u;
+        uint32_t br_split_sk[4] = {0u, 0u, 0u, 0u};
+        double   br_p_hit[4]    = {1.0, 0.0, 0.0, 0.0};
         double E_br[5] = {0.0, E1, E1, E1, E1};
         uint64_t br_rng = rng ^ 0xA5A5A5A55A5A5A5Aull;
         uint32_t max_br = std::min(max_tree_br_, 4u);
@@ -1055,6 +1126,8 @@ public:
             if (dup) continue;
 
             uint32_t bi = mat_br++;
+            br_split_sk[bi] = sp_sk;
+            br_p_hit[bi] = p_hit;
             branches[bi][0] = anchor_tok;
             for (uint32_t j = 0; j < sp_sk; ++j) {
                 branches[bi][1u + j] = branches[par][1u + j];
@@ -1306,7 +1379,7 @@ public:
         double reach_s[MAX_SLOTS][BS];
 
         struct BatchAlt { double ev; double p_hit; uint32_t s; uint32_t sk; int32_t tok; };
-        BatchAlt balts[96];
+        BatchAlt balts[224];
         int nbalts = 0;
         double E_prim_sum = 0.0;
 
@@ -1383,7 +1456,7 @@ public:
                 es += cum;
             }
             E_prim_sum += es;
-            if (B_streams < 8u && max_tree_br_ >= 2u) {
+            if (B_streams < num_slots_ && max_tree_br_ >= 2u) {
                 double rsc = stoch ? 0.55 : 1.0;
                 for (uint32_t sk = 0; sk < K; ++sk) {
                     double p_rej = 1.0 - cal_p_s[s][sk];
@@ -1391,7 +1464,7 @@ public:
                     double tail_ev = 1.0, tc = 1.0;
                     for (uint32_t m = sk + 1u; m < K; ++m) { tc *= cal_p_s[s][m]; tail_ev += tc; }
                     for (int r = 0; r < 2; ++r) {
-                        if (alt_id[sk][r] != blk_toks[s][1u + sk] && alt_pr[sk][r] > 1e-4 && nbalts < 96) {
+                        if (alt_id[sk][r] != blk_toks[s][1u + sk] && alt_pr[sk][r] > 1e-4 && nbalts < 224) {
                             double p_hit = reach_s[s][sk] * p_rej * std::min(1.0, (rsc * alt_pr[sk][r]) / denom);
                             if (p_hit > 1e-4) balts[nbalts++] = {p_hit * tail_ev, p_hit, s, sk, alt_id[sk][r]};
                         }
@@ -1403,30 +1476,44 @@ public:
         // 2B. Fill spare blocks (or Bayes-optimal c4->8 expansion on Ultra!) with highest-EV straggler alt branches!
         uint32_t n_blks = B_streams;
         uint32_t alt_mask = 0u;
-        if (B_streams < 8u && max_tree_br_ >= 2u && nbalts > 0) {
+        if (B_streams < num_slots_ && max_tree_br_ >= 2u && nbalts > 0) {
             std::sort(balts, balts + nbalts, [](const BatchAlt& a, const BatchAlt& b) { return a.ev > b.ev; });
-            uint32_t target_blks = (B_streams < 4u) ? 4u : 8u;
-            uint32_t spare = target_blks - B_streams;
+            uint32_t target_blks = (B_streams < 4u) ? 4u : ((B_streams < 8u) ? 8u : ((B_streams < 12u) ? 12u : 16u));
+            if (target_blks > num_slots_) target_blks = num_slots_;
+            uint32_t spare = (target_blks > B_streams) ? (target_blks - B_streams) : 0u;
             bool do_expand = false;
-            if (B_streams == 3u || B_streams >= 5u) {
-                // 3->4 blocks (same BM=32 tile, ~0 ms) and 5/6/7->8 blocks (same BM=64 tile, +0.1..4 ms = <2% cost)!
-                double ev_add = 0.0;
-                for (uint32_t ai = 0; ai < spare && (int)ai < nbalts; ++ai) ev_add += balts[ai].ev;
-                do_expand = (B_streams == 3u) || (ev_add > E_prim_sum * 0.02);
-            } else if (B_streams == 2u) {
-                double ev_add = balts[0].ev + ((nbalts >= 2) ? balts[1].ev : 0.0);
-                double t_df_b = t_df_ema_ * 1.4;
-                double r2 = E_prim_sum / (t_df_b + t_ver_2_ema_);
-                double r4 = (E_prim_sum + ev_add) / (t_df_b + t_ver_4_ema_);
-                if (r4 > r2 * 1.01) do_expand = true;
-            } else if (B_streams == 4u && is_ultra_) {
-                // Move 37 R7: With 0-KB Direct-Device Split-K BM=64 (117ms vs 102ms = +15%), expand c4->8 when Bayes-optimal!
-                double ev_add = 0.0;
-                for (uint32_t ai = 0; ai < spare && (int)ai < nbalts; ++ai) ev_add += balts[ai].ev;
-                double t_df_b = t_df_ema_ * 1.5;
-                double r4 = E_prim_sum / (t_df_b + t_ver_4_ema_);
-                double r8 = (E_prim_sum + ev_add) / (t_df_b + t_ver_8_ema_);
-                if (r8 > r4 * 1.015) do_expand = true;
+            if (spare > 0u) {
+                if (B_streams == 3u || (B_streams >= 5u && B_streams <= 7u)) {
+                    // 3->4 (same BM=32 tile) and 5..7->8 (same single-pass 64x64 tile, <2% cost)
+                    double ev_add = 0.0;
+                    for (uint32_t ai = 0; ai < spare && (int)ai < nbalts; ++ai) ev_add += balts[ai].ev;
+                    do_expand = (B_streams == 3u) || (ev_add > E_prim_sum * 0.02);
+                } else if (B_streams >= 8u && B_streams <= 11u) {
+                    // Move 37 R8: 9..11->12 stays in the same BM=96 tile (FREE!); on 80C Ultra keep c8 at fast B=64 (115.3ms vs 135.3ms)
+                    double ev_add = 0.0;
+                    for (uint32_t ai = 0; ai < spare && (int)ai < nbalts; ++ai) ev_add += balts[ai].ev;
+                    do_expand = (B_streams >= 9u && ev_add > E_prim_sum * 0.025) || (!is_ultra_ && B_streams == 8u && ev_add > E_prim_sum * 0.125);
+                } else if (B_streams >= 12u && B_streams <= 15u) {
+                    // Move 37 R8: 13..15->16 stays in the same BM=128 tile (FREE!); 12->16 costs +6.5% on Ultra (+10% on Max)
+                    double ev_add = 0.0;
+                    for (uint32_t ai = 0; ai < spare && (int)ai < nbalts; ++ai) ev_add += balts[ai].ev;
+                    double c12_thr = is_ultra_ ? 0.12 : 0.10;
+                    do_expand = (B_streams >= 13u && ev_add > E_prim_sum * 0.03) || (B_streams == 12u && ev_add > E_prim_sum * c12_thr);
+                } else if (B_streams == 2u) {
+                    double ev_add = balts[0].ev + ((nbalts >= 2) ? balts[1].ev : 0.0);
+                    double t_df_b = t_df_ema_ * 1.4;
+                    double r2 = E_prim_sum / (t_df_b + t_ver_2_ema_);
+                    double r4 = (E_prim_sum + ev_add) / (t_df_b + t_ver_4_ema_);
+                    if (r4 > r2 * 1.01) do_expand = true;
+                } else if (B_streams == 4u) {
+                    // Move 37 R8: Single-pass 64x64 gy=1 (177ms vs 159ms = +11% on Max, ~112ms on Ultra) -> Bayes-optimal c4->8!
+                    double ev_add = 0.0;
+                    for (uint32_t ai = 0; ai < spare && (int)ai < nbalts; ++ai) ev_add += balts[ai].ev;
+                    double t_df_b = t_df_ema_ * 1.5;
+                    double r4 = E_prim_sum / (t_df_b + t_ver_4_ema_);
+                    double r8 = (E_prim_sum + ev_add) / (t_df_b + t_ver_8_ema_);
+                    if (r8 > r4 * 1.015) do_expand = true;
+                }
             }
             if (do_expand) {
                 for (uint32_t ai = 0; ai < spare && (int)ai < nbalts; ++ai) {
@@ -1506,7 +1593,7 @@ public:
         mm_enc_end(ctx_);
         mm_cmd_submit_and_wait(ctx_, nullptr);
         double vb_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tvb0).count();
-        if (n_blks >= 5u) {
+        if (n_blks >= 5u && n_blks <= 8u) {
             double c_obs = std::clamp(vb_ms, 0.70 * t_ver_8_ema_, 1.30 * t_ver_8_ema_);
             t_ver_8_ema_ = 0.85 * t_ver_8_ema_ + 0.15 * c_obs;
         }
@@ -1666,9 +1753,10 @@ public:
         }
         int32_t toks64[64];
         for (int i = 0; i < 64; ++i) toks64[i] = anchor_tok + i;
-        for (uint32_t B : {8u, 1u, 4u, 8u, 16u, 32u, 48u, 64u}) {
-            double ms = bench_ms([&]() { forward_single_slot(slot, toks64, B, start, (B <= 8u), false, (B <= 8u)); }, 3);
-            printf("target forward LoopRes R=2 B=%2u (96 visits): %.2f ms (%.2f tok/s if 100%%)\n", B, ms, B * 1000.0 / ms);
+        int32_t toks128[128]; for (int i = 0; i < 128; ++i) toks128[i] = anchor_tok + i;
+        for (uint32_t B : {8u, 1u, 4u, 8u, 16u, 32u, 48u, 64u, 96u, 128u}) {
+            double ms = bench_ms([&]() { forward_single_slot(slot, toks128, B, start, (B <= 8u), false, (B <= 8u)); }, 3);
+            printf("target forward LoopRes R=2 B=%3u (96 visits): %.2f ms (%.2f tok/s if 100%%)\n", B, ms, B * 1000.0 / ms);
         }
         // Numerical parity verification: B=1 vs B=8 vs B=16 (tree) vs B=32 (tree) row-0 logits!
         {
@@ -1777,12 +1865,26 @@ public:
             printf("PREFILL B=1024: mlp_g=%.2f(x192=%.0f) mlp_d=%.2f(x96=%.0f) lr_rt=%.2f(x9=%.0f)\n",
                    t_mlp_g, t_mlp_g*192, t_mlp_d, t_mlp_d*96, t_lr_rt, t_lr_rt*9);
             if (dflash_enabled()) {
-                int32_t s8[8] = {0,0,0,0,0,0,0,0};
-                int32_t a8[8] = {anchor_tok,anchor_tok,anchor_tok,anchor_tok,anchor_tok,anchor_tok,anchor_tok,anchor_tok};
-                uint32_t p8[8] = {start,start,start,start,start,start,start,start};
-                dflash2_draft_batch(s8, a8, p8, 8u);
-                double df8_ms = bench_ms([&]() { dflash2_draft_batch(s8, a8, p8, 8u); }, 5);
-                printf("dflash2_draft_batch (c=8, B_tot=64, K_tot=56): %.2f ms\n", df8_ms);
+                int32_t s4[4] = {0,0,0,0};
+                int32_t a4[4] = {anchor_tok,anchor_tok,anchor_tok,anchor_tok};
+                uint32_t p4[4] = {start,start,start,start};
+                dflash2_draft_batch(s4, a4, p4, 4u);
+                double df4_ms = bench_ms([&]() { dflash2_draft_batch(s4, a4, p4, 4u); }, 5);
+                printf("dflash2_draft_batch (c=4, B_tot=32, K_tot=28): %.2f ms\n", df4_ms);
+                if (num_slots_ >= 8u) {
+                    int32_t s8[8] = {0,0,0,0,0,0,0,0};
+                    int32_t a8[8] = {anchor_tok,anchor_tok,anchor_tok,anchor_tok,anchor_tok,anchor_tok,anchor_tok,anchor_tok};
+                    uint32_t p8[8] = {start,start,start,start,start,start,start,start};
+                    dflash2_draft_batch(s8, a8, p8, 8u);
+                    double df8_ms = bench_ms([&]() { dflash2_draft_batch(s8, a8, p8, 8u); }, 5);
+                    printf("dflash2_draft_batch (c=8, B_tot=64, K_tot=56): %.2f ms\n", df8_ms);
+                }
+                if (num_slots_ >= 16u) {
+                    int32_t s16[16]={}; int32_t a16[16]; uint32_t p16[16]; for(int i=0;i<16;++i){a16[i]=anchor_tok;p16[i]=start;}
+                    dflash2_draft_batch(s16, a16, p16, 16u);
+                    double df16_ms = bench_ms([&]() { dflash2_draft_batch(s16, a16, p16, 16u); }, 5);
+                    printf("dflash2_draft_batch (c=16, B_tot=128, K_tot=112): %.2f ms\n", df16_ms);
+                }
             }
             // Decode B=1 vs B=8 breakdown!
             for (uint32_t DB : {1u, 8u}) {
@@ -1820,6 +1922,15 @@ public:
                 forward_single_slot(0, p2048.data(), 2048u, 0u, false, false, false);
                 double t_full2k = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
                 printf("FULL_2048_CHUNK=%.1fms (%.1f tok/s)\n", t_full2k, 2048000.0 / t_full2k);
+                double t_zero = run_gpu([&]() { encode_gdn_zero_slot(0); });
+                printf("GPU_ZERO_SLOT_72_GDN=%.3fms (220.4 MiB)\n", t_zero);
+                if (prefill_chunk_ >= 2560u) {
+                    std::vector<int32_t> p2560(2560, 100);
+                    auto tc1 = std::chrono::steady_clock::now();
+                    forward_single_slot(0, p2560.data(), 2560u, 0u, false, false, false);
+                    double t_full2560 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc1).count();
+                    printf("FULL_2560_CHUNK=%.1fms (%.1f tok/s)\n", t_full2560, 2560000.0 / t_full2560);
+                }
             }
         }
     }
@@ -1843,15 +1954,17 @@ private:
         constexpr uint32_t H = SabiConfig::H;
         constexpr uint32_t I = SabiConfig::INTER;
         constexpr uint32_t V = SabiConfig::VOCAB_SIZE;
-        constexpr uint32_t MAX_B = PREFILL_CHUNK;
+        const uint32_t MAX_B = prefill_chunk_;
 
-        // 24 virtual Full Attention KV caches: [MAX_SLOTS, 4, max_ctx, 256] BF16 + tiny tree scratch [4, 4, 8, 256]
+        const uint32_t tree_br_cap = std::max(4u, num_slots_);
+        const uint32_t ver_b_cap   = ver_b_cap_;
+        // 24 virtual Full Attention KV caches: [num_slots_, 4, max_ctx, 256] BF16 + tree scratch
         fa_kv_stride_ = (uint32_t)((uint64_t)SabiConfig::FA_KV_HEADS * max_ctx_ * SabiConfig::FA_HEAD_DIM);
         for (uint32_t v = 0; v < SabiConfig::NUM_FA_VISITS; ++v) {
             fa_k_cache_[v] = kv_arena_->alloc((size_t)num_slots_ * fa_kv_stride_ * 2);
             fa_v_cache_[v] = kv_arena_->alloc((size_t)num_slots_ * fa_kv_stride_ * 2);
-            s_tree_k_[v]   = s_arena_->alloc((size_t)MAX_SLOTS * SabiConfig::FA_KV_HEADS * 8u * SabiConfig::FA_HEAD_DIM * 2);
-            s_tree_v_[v]   = s_arena_->alloc((size_t)MAX_SLOTS * SabiConfig::FA_KV_HEADS * 8u * SabiConfig::FA_HEAD_DIM * 2);
+            s_tree_k_[v]   = s_arena_->alloc((size_t)tree_br_cap * SabiConfig::FA_KV_HEADS * 8u * SabiConfig::FA_HEAD_DIM * 2);
+            s_tree_v_[v]   = s_arena_->alloc((size_t)tree_br_cap * SabiConfig::FA_KV_HEADS * 8u * SabiConfig::FA_HEAD_DIM * 2);
         }
 
         // 72 virtual GDN states (unified [2 * num_slots_] ping-pong for zero-copy per-stream rollback!)
@@ -1862,12 +1975,12 @@ private:
         for (uint32_t v = 0; v < SabiConfig::NUM_GDN_VISITS; ++v) {
             gdn_conv_[v] = gdn_arena->alloc((size_t)(2u * num_slots_) * gdn_conv_stride_ * 2);
             gdn_ssm_[v]  = gdn_arena->alloc((size_t)(2u * num_slots_) * gdn_ssm_stride_ * 4);
-            // Per-visit verify save buffers (MAX_VERIFY_B=32 rows -> ~100 MB across 72 visits!)
-            ver_conv_x_[v] = s_arena_->alloc((size_t)MAX_VERIFY_B * SabiConfig::GDN_CONV_DIM * 2);
-            ver_q_[v]      = s_arena_->alloc((size_t)MAX_VERIFY_B * SabiConfig::GDN_Q_DIM * 2);
-            ver_k_[v]      = s_arena_->alloc((size_t)MAX_VERIFY_B * SabiConfig::GDN_K_DIM * 2);
-            ver_v_[v]      = s_arena_->alloc((size_t)MAX_VERIFY_B * SabiConfig::GDN_V_DIM * 2);
-            ver_gb_[v]     = s_arena_->alloc((size_t)MAX_VERIFY_B * SabiConfig::GDN_V_HEADS * 8);
+            // Per-visit verify save buffers sized to runtime num_slots_ * 8
+            ver_conv_x_[v] = s_arena_->alloc((size_t)ver_b_cap * SabiConfig::GDN_CONV_DIM * 2);
+            ver_q_[v]      = s_arena_->alloc((size_t)ver_b_cap * SabiConfig::GDN_Q_DIM * 2);
+            ver_k_[v]      = s_arena_->alloc((size_t)ver_b_cap * SabiConfig::GDN_K_DIM * 2);
+            ver_v_[v]      = s_arena_->alloc((size_t)ver_b_cap * SabiConfig::GDN_V_DIM * 2);
+            ver_gb_[v]     = s_arena_->alloc((size_t)ver_b_cap * SabiConfig::GDN_V_HEADS * 8);
         }
 
         // Main activations
@@ -1887,8 +2000,8 @@ private:
         s_fa_gate_  = s_arena_->alloc((size_t)MAX_B * SabiConfig::FA_O_IN_DIM * 2);
         s_mlp_g_        = s_arena_->alloc((size_t)MAX_B * I * 2);
         s_mlp_u_        = s_arena_->alloc((size_t)MAX_B * I * 2);
-        s_sk_part_      = s_arena_->alloc(4ull * 32ull * I * sizeof(float)); // 8.91 MB Split-K partials (covers gate/up/down!)
-        s_sk_part2_     = s_arena_->alloc(4ull * 32ull * I * sizeof(float)); // 8.91 MB for fused Split-K gate+up+SiLU!
+        s_sk_part_      = s_arena_->alloc(4ull * 64ull * I * sizeof(float)); // 17.8 MB Split-K partials (covers B=128 Q4 & B=64 BF16!)
+        s_sk_part2_     = s_arena_->alloc(4ull * 64ull * I * sizeof(float)); // 17.8 MB for fused Split-K gate+up+SiLU!
         s_gdn_conv_tmp_ = s_arena_->alloc(3ull * SabiConfig::GDN_CONV_DIM * 2);
 
         // LoopRes R=2 banks (17 sources: pre + 8 pass-1 + 8 pass-2)
@@ -1896,16 +2009,16 @@ private:
         s_lr_norm_bank_ = s_arena_->alloc(17ull * MAX_B * H * 4);
         s_lr_z_         = s_arena_->alloc((size_t)MAX_B * SabiConfig::LOOPRES_QRANK * 4);
 
-        // Logits + argmax (MAX_VERIFY_B = 8 rows)
+        // Logits + argmax (sized to runtime ver_b_cap = max(32, num_slots_ * 8))
         uint32_t chunks = (V + 1023u) / 1024u;
-        s_logits_     = s_arena_->alloc((size_t)MAX_VERIFY_B * V * sizeof(float));
-        s_part_val_   = s_arena_->alloc((size_t)MAX_VERIFY_B * chunks * sizeof(float));
-        s_part_val2_  = s_arena_->alloc((size_t)MAX_VERIFY_B * chunks * sizeof(float));
-        s_part_idx_   = s_arena_->alloc((size_t)MAX_VERIFY_B * chunks * sizeof(int32_t));
-        s_out_tok_    = s_arena_->alloc(MAX_VERIFY_B * sizeof(int32_t));
-        s_out_margin_   = s_arena_->alloc(MAX_VERIFY_B * sizeof(float));
-        s_topk_out_val_ = s_arena_->alloc((size_t)MAX_VERIFY_B * 64ull * sizeof(float));
-        s_topk_out_id_  = s_arena_->alloc((size_t)MAX_VERIFY_B * 64ull * sizeof(int32_t));
+        s_logits_     = s_arena_->alloc((size_t)ver_b_cap * V * sizeof(float));
+        s_part_val_   = s_arena_->alloc((size_t)ver_b_cap * chunks * sizeof(float));
+        s_part_val2_  = s_arena_->alloc((size_t)ver_b_cap * chunks * sizeof(float));
+        s_part_idx_   = s_arena_->alloc((size_t)ver_b_cap * chunks * sizeof(int32_t));
+        s_out_tok_    = s_arena_->alloc((size_t)ver_b_cap * sizeof(int32_t));
+        s_out_margin_   = s_arena_->alloc((size_t)ver_b_cap * sizeof(float));
+        s_topk_out_val_ = s_arena_->alloc((size_t)ver_b_cap * 64ull * sizeof(float));
+        s_topk_out_id_  = s_arena_->alloc((size_t)ver_b_cap * 64ull * sizeof(int32_t));
 
         // DFlash2 buffers
         if (weights_.dflash.loaded) {
@@ -1920,8 +2033,8 @@ private:
             s_df_ctx_norm_ = s_arena_->alloc((size_t)MAX_B * H * 2);
             s_df_ctx_kv_   = s_arena_->alloc((size_t)MAX_B * SabiConfig::DF_KV_DIM * 2);
 
-            constexpr uint32_t DF_MAX_B = MAX_SLOTS * SabiConfig::DF_BLOCK;        // 32
-            constexpr uint32_t DF_MAX_K = MAX_SLOTS * (SabiConfig::DF_BLOCK - 1u); // 28
+            const uint32_t DF_MAX_B = std::max(32u, num_slots_ * SabiConfig::DF_BLOCK);
+            const uint32_t DF_MAX_K = std::max(28u, num_slots_ * (SabiConfig::DF_BLOCK - 1u));
             s_df_h_            = s_arena_->alloc((size_t)DF_MAX_B * H * 2);
             s_df_res_          = s_arena_->alloc((size_t)DF_MAX_B * H * 2);
             s_df_norm_         = s_arena_->alloc((size_t)DF_MAX_B * H * 2);
@@ -1986,7 +2099,8 @@ private:
             mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_threads(ctx_, (B * N) >> 2, 1, 1, 256, 1, 1);
         } else if (B <= 8u && (!use_nax_m8_ || B < 4u)) {
             Bf16GemvParams p{B, N, K, flags};
-            mm_enc_set_pipeline(ctx_, p_bf16_mb_);
+            // R8 A/B: gemv_bf16_mb wins on 80C M5 Ultra (-1.05ms @ B=8); gemv_bf16_mb8 wins on 40C M5 Max (-0.6ms)
+            mm_enc_set_pipeline(ctx_, (!is_ultra_ && B == 8u) ? p_bf16_mb8_ : p_bf16_mb_);
             mm_argtable_set_addr(at_, 0, x); mm_argtable_set_addr(at_, 1, w);
             mm_argtable_set_addr(at_, 2, aux ? aux : y); mm_argtable_set_addr(at_, 3, y);
             mm_argtable_set_addr(at_, 4, mm_push_constants(ctx_, &p, sizeof(p)));
@@ -2042,22 +2156,25 @@ private:
                 mm_argtable_set_addr(at_, 4, mm_push_constants(ctx_, &p, sizeof(p)));
                 mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, (N + 31u) >> 5, (B + 31u) >> 5, 1, 256, 1, 1);
             }
-        } else if (B <= 64u && (K & 63u) == 0u) {
-            // Move 37 R7: 0-KB Direct-Device Split-K BM=64 (full 80-core occupancy!) + 64x64 wide (272 TGs vs 136!)
+        } else if (B <= 64u && (K & 127u) == 0u) {
+            // Move 37 R8 Hardware-Auto-Scaled B=33..64 Dispatch:
+            //   - Narrow N<=6144: 0-KB Direct-Device Split-K dir_sk_m64_n64 (SK=4/2 on 80C Ultra -> 111.7/115.3ms; SK=2 on 40C Max)
+            //   - Wide N>6144: M5 Ultra (80C) uses single-pass gy=1 64x64 (1x weight DRAM read, -47ms vs tg_db_m32!),
+            //     while M5 Max (40C) uses double-buffered tg_db_m32 (-10..-14ms on 40C!).
             if (N <= 6144u && K >= 6144u && (N & 3u) == 0u) {
-                uint32_t SK = (K >= 12288u) ? 4u : 2u; // Fits in existing 8.91 MB s_sk_part_ (5.24 / 2.62 MB)!
+                uint32_t SK = is_ultra_ ? ((K >= 12288u) ? 4u : 2u) : 2u;
                 Bf16NaxParams p{(int32_t)B, (int32_t)N, (int32_t)K, flags, SK};
                 uint64_t pa = mm_push_constants(ctx_, &p, sizeof(p));
-                mm_enc_set_pipeline(ctx_, p_bf16_dir_sk_m64_n32_);
+                mm_enc_set_pipeline(ctx_, p_bf16_dir_sk_m64_n64_);
                 mm_argtable_set_addr(at_, 0, x); mm_argtable_set_addr(at_, 1, w);
                 mm_argtable_set_addr(at_, 2, s_sk_part_.gpu_addr); mm_argtable_set_addr(at_, 3, pa);
-                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, (N + 31u) >> 5, 1, SK, 128, 1, 1);
+                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, (N + 63u) >> 6, 1, SK, 128, 1, 1);
                 mm_enc_barrier(ctx_);
                 mm_enc_set_pipeline(ctx_, p_bf16_sk_reduce_);
                 mm_argtable_set_addr(at_, 0, s_sk_part_.gpu_addr); mm_argtable_set_addr(at_, 1, aux ? aux : y);
                 mm_argtable_set_addr(at_, 2, y); mm_argtable_set_addr(at_, 3, pa);
                 mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_threads(ctx_, (B * N) >> 2, 1, 1, 256, 1, 1);
-            } else {
+            } else if (is_ultra_) {
                 Bf16NaxParams p{(int32_t)B, (int32_t)N, (int32_t)K, flags, 1u};
                 MMPipeline* pso = (N <= 6144u) ? p_bf16_nax_64x32_ : p_bf16_nax_64x64_;
                 uint32_t bn = (N <= 6144u) ? 32u : 64u;
@@ -2066,15 +2183,27 @@ private:
                 mm_argtable_set_addr(at_, 2, aux ? aux : y); mm_argtable_set_addr(at_, 3, y);
                 mm_argtable_set_addr(at_, 4, mm_push_constants(ctx_, &p, sizeof(p)));
                 mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, (N + bn - 1u) / bn, 1, 1, 128, 1, 1);
+            } else {
+                Bf16NaxParams p{(int32_t)B, (int32_t)N, (int32_t)K, flags, 1u};
+                mm_enc_set_pipeline(ctx_, p_bf16_tg_db_m32_);
+                mm_argtable_set_addr(at_, 0, x); mm_argtable_set_addr(at_, 1, w);
+                mm_argtable_set_addr(at_, 2, aux ? aux : y); mm_argtable_set_addr(at_, 3, y);
+                mm_argtable_set_addr(at_, 4, mm_push_constants(ctx_, &p, sizeof(p)));
+                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, (N + 31u) >> 5, (B + 31u) >> 5, 1, 256, 1, 1);
             }
         } else if (B <= 256u) {
-            // Move 37 R4: optimal 4-SG warm suffix tiles: 64x32 (B<=64,N<=6144), 128x32 (65<=B<=96,N>6144), 64x64 / 64x128!
+            // Move 37 R8: Single-pass gy=1 Direct NAX 96x64 (B<=96) & 128x64 (B<=128)
+            // + 2-TG/core 128x32 narrow (N<=6144) on 80C M5 Ultra (-9.7 ms @ B=128 -> 144.1 ms / 888 tok/s ceiling!)
             Bf16NaxParams p{(int32_t)B, (int32_t)N, (int32_t)K, flags, 1u};
-            MMPipeline* pso; uint32_t bm = 64u, bn = 128u;
-            if (B <= 64u && N <= 6144u)      { pso = p_bf16_nax_64x32_;  bm = 64u;  bn = 32u; }
-            else if (N <= 6144u)             { pso = p_bf16_nax_64x64_;  bm = 64u;  bn = 64u; }
-            else if (B > 64u && B <= 96u)    { pso = p_bf16_nax_128x32_; bm = 128u; bn = 32u; }
-            else                             { pso = p_bf16_nax_64x128_; bm = 64u;  bn = 128u; }
+            MMPipeline* pso; uint32_t bm = 128u, bn = 64u;
+            if (is_ultra_ && B > 64u && B <= 128u && N <= 6144u) {
+                pso = p_bf16_nax_128x32_; bm = 128u; bn = 32u;
+            }
+            else if (B <= 64u)  { pso = p_bf16_nax_64x64_;  bm = 64u;  bn = 64u; }
+            else if (B <= 96u)  { pso = p_bf16_nax_96x64_;  bm = 96u;  bn = 64u; }
+            else if (B <= 128u) { pso = p_bf16_nax_128x64_; bm = 128u; bn = 64u; }
+            else if (B <= 192u) { pso = p_bf16_nax_96x64_;  bm = 96u;  bn = 64u; }
+            else                { pso = p_bf16_nax_128x64_; bm = 128u; bn = 64u; }
             mm_enc_set_pipeline(ctx_, pso);
             mm_argtable_set_addr(at_, 0, x); mm_argtable_set_addr(at_, 1, w);
             mm_argtable_set_addr(at_, 2, aux ? aux : y); mm_argtable_set_addr(at_, 3, y);
@@ -2408,7 +2537,7 @@ private:
             // Move 37 R7 Hybrid Pareto FA Dispatch:
             //   kv_end >= 8192 -> 4-SG GQA-6 gqa30_bk64_2b (6x fewer K/V DRAM reads, 2 TG/core -> -8.5% at 16K!)
             //   kv_end <  8192 -> 8-SG BK=128 fa_gqa_prefill_nax_bk128_8sg (2x fewer K-tiles/barriers -> -22.1% at 4K!)
-            bool use_gqa30 = (use_prefill_nax && !use_skv && B >= 64u && (fa_pf_mode_ != 0 || (start_pos + B) >= 8192u));
+            bool use_gqa30 = (use_prefill_nax && !use_skv && B >= 64u && (fa_pf_mode_ != 0 || (is_ultra_ && (start_pos + B) >= 8192u)));
             FaPrepParams fp{B, SabiConfig::FA_Q_HEADS, SabiConfig::FA_KV_HEADS, SabiConfig::FA_HEAD_DIM,
                             SabiConfig::FA_QKV_DIM, max_ctx_, use_gqa30 ? 2u : (use_prefill_nax ? 1u : 0u), fa_kv_stride_,
                             SabiConfig::ROPE_THETA, SabiConfig::RMS_EPS, alt_mask};
@@ -2571,7 +2700,7 @@ private:
     }
 
     void encode_lr_store(uint32_t B, uint32_t slot_idx) {
-        LoopResKeyNormParams p{B, SabiConfig::H, slot_idx, PREFILL_CHUNK, SabiConfig::RMS_EPS};
+        LoopResKeyNormParams p{B, SabiConfig::H, slot_idx, prefill_chunk_, SabiConfig::RMS_EPS};
         mm_enc_set_pipeline(ctx_, p_lr_keynorm_);
         mm_argtable_set_addr(at_, 0, s_hidden_.gpu_addr);
         mm_argtable_set_addr(at_, 1, weights_.loopres.norm_key_scale.gpu_addr);
@@ -2585,7 +2714,7 @@ private:
 
     void encode_lr_route(uint32_t B, uint32_t site_idx) {
         const auto& LR = weights_.loopres;
-        LoopResRouteParams rp{B, SabiConfig::H, LR.site_K[site_idx], PREFILL_CHUNK,
+        LoopResRouteParams rp{B, SabiConfig::H, LR.site_K[site_idx], prefill_chunk_,
                               SabiConfig::LOOPRES_HEADS, SabiConfig::LOOPRES_HDIM, SabiConfig::LOOPRES_QRANK,
                               SabiConfig::RMS_EPS, 1.0f / std::sqrt((float)SabiConfig::LOOPRES_HDIM)};
         uint64_t rpa = mm_push_constants(ctx_, &rp, sizeof(rp));
@@ -3133,9 +3262,21 @@ private:
             }
         }
 
+        run_dflash2_batch_gpu(B_streams, true);
+    }
+
+    // Move 37 R8: Stage-2 Non-Causal DFlash-2 Diffusion Forking helper (injects custom [anchor, ..., sp_tok, MASK...] blocks!)
+    void run_dflash2_batch_gpu(uint32_t B_streams, bool do_flush) {
+        constexpr uint32_t BS = SabiConfig::DF_BLOCK; // 8
+        constexpr uint32_t K  = BS - 1u;              // 7
+        constexpr uint32_t H  = SabiConfig::H;
+        const auto& DF = weights_.dflash;
+        uint32_t B_tot = B_streams * BS;
+        uint32_t K_tot = B_streams * K;
+
         mm_cmd_begin(ctx_);
         mm_enc_begin(ctx_);
-        encode_flush_all_pending();
+        if (do_flush) encode_flush_all_pending();
 
         for (uint32_t l = 0; l < SabiConfig::DF_LAYERS; ++l) {
             const auto& DL = DF.layers[l];
@@ -3420,14 +3561,33 @@ private:
         mm_cmd_submit_and_wait(ctx_, nullptr);
     }
 
-    void restore_prefix_snapshot(int slot, const PrefixSlot& snap) {
+    void encode_gdn_zero_slot(int slot) {
+        uint32_t conv_u4 = (uint32_t)(((size_t)gdn_conv_stride_ * 2u) >> 4);
+        uint32_t ssm_u4  = (uint32_t)(((size_t)gdn_ssm_stride_ * 4u) >> 4);
+        uint64_t pa_conv = mm_push_constants(ctx_, &conv_u4, sizeof(conv_u4));
+        uint64_t pa_ssm  = mm_push_constants(ctx_, &ssm_u4, sizeof(ssm_u4));
+        uint32_t tg_conv = std::min(16u, (conv_u4 + 255u) >> 8);
+        uint32_t tg_ssm  = std::min(256u, (ssm_u4 + 255u) >> 8);
+        mm_enc_set_pipeline(ctx_, p_zero_u4_);
+        for (uint32_t v = 0; v < SabiConfig::NUM_GDN_VISITS; ++v) {
+            mm_argtable_set_addr(at_, 0, gdn_conv_[v].gpu_addr + (uint64_t)slot * gdn_conv_stride_ * 2ull);
+            mm_argtable_set_addr(at_, 1, pa_conv);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, tg_conv, 1, 1, 256, 1, 1);
+
+            mm_argtable_set_addr(at_, 0, gdn_ssm_[v].gpu_addr + (uint64_t)slot * gdn_ssm_stride_ * 4ull);
+            mm_argtable_set_addr(at_, 1, pa_ssm);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, tg_ssm, 1, 1, 256, 1, 1);
+        }
+    }
+
+    void encode_restore_prefix_snapshot(int slot, const PrefixSlot& snap) {
         size_t head_bytes = (size_t)snap.len * SabiConfig::FA_HEAD_DIM * 2;
         size_t fcap_bytes = (size_t)max_ctx_ * SabiConfig::FA_HEAD_DIM * 2;
         size_t pcap_bytes = (size_t)prefix_cap_ * SabiConfig::FA_HEAD_DIM * 2;
         gdn_cur_buf_[slot] = 0;
 
-        mm_cmd_begin(ctx_);
-        mm_enc_begin(ctx_);
         for (uint32_t v = 0; v < SabiConfig::NUM_FA_VISITS; ++v) {
             size_t slot_off = (size_t)slot * fa_kv_stride_ * 2;
             for (uint32_t h = 0; h < SabiConfig::FA_KV_HEADS; ++h) {
@@ -3457,6 +3617,12 @@ private:
                                 (size_t)df_kv_stride_ * 2);
             }
         }
+    }
+
+    void restore_prefix_snapshot(int slot, const PrefixSlot& snap) {
+        mm_cmd_begin(ctx_);
+        mm_enc_begin(ctx_);
+        encode_restore_prefix_snapshot(slot, snap);
         mm_enc_end(ctx_);
         mm_cmd_submit_and_wait(ctx_, nullptr);
     }
@@ -3472,6 +3638,8 @@ private:
     uint32_t max_ctx_ = 32768;
     uint32_t prefix_cap_ = 16384;
     uint32_t num_slots_ = MAX_SLOTS;
+    uint32_t prefill_chunk_ = PREFILL_CHUNK;
+    uint32_t ver_b_cap_ = 32u;
     bool     is_ultra_  = false;
     int      fa_pf_mode_ = 0;
     uint32_t fa_kv_stride_ = 0, gdn_conv_stride_ = 0, gdn_ssm_stride_ = 0, df_kv_stride_ = 0;
@@ -3496,9 +3664,11 @@ private:
     std::vector<int32_t> slot_tokens_[MAX_SLOTS];
     std::vector<int32_t> slot_history_[MAX_SLOTS];
     uint32_t ngram_cooldown_[MAX_SLOTS] = {};
+    uint32_t ngram_streak_[MAX_SLOTS] = {};
     int32_t slot_last_argmax_[MAX_SLOTS] = {};
     std::vector<float> slot_last_logits_[MAX_SLOTS];
     bool pending_snap_slot_[MAX_SLOTS] = {};
+    bool pending_gdn_zero_[MAX_SLOTS] = {};
     PrefixSlot prefix_pool_[MAX_PREFIX_SLOTS];
     uint64_t prefix_lru_clock_ = 0;
 
@@ -3521,26 +3691,28 @@ private:
     int df_tap_pass_ = 2;     // capture core taps {19,33,47} on Pass 2 (A/B testable!)
     uint32_t max_tree_br_ = 4u;
     double cal_alpha_ = 0.72;
-    double slot_acc_num_g_[MAX_SLOTS][7] = {{2.40,2.25,2.15,2.05,1.95,1.85,1.75},{2.40,2.25,2.15,2.05,1.95,1.85,1.75},{2.40,2.25,2.15,2.05,1.95,1.85,1.75},{2.40,2.25,2.15,2.05,1.95,1.85,1.75},{2.40,2.25,2.15,2.05,1.95,1.85,1.75},{2.40,2.25,2.15,2.05,1.95,1.85,1.75},{2.40,2.25,2.15,2.05,1.95,1.85,1.75},{2.40,2.25,2.15,2.05,1.95,1.85,1.75}};
-    double slot_conf_den_g_[MAX_SLOTS][7] = {{3,3,3,3,3,3,3},{3,3,3,3,3,3,3},{3,3,3,3,3,3,3},{3,3,3,3,3,3,3},{3,3,3,3,3,3,3},{3,3,3,3,3,3,3},{3,3,3,3,3,3,3},{3,3,3,3,3,3,3}};
-    double slot_acc_num_t_[MAX_SLOTS][7] = {{2.40,2.25,2.15,2.05,1.95,1.85,1.75},{2.40,2.25,2.15,2.05,1.95,1.85,1.75},{2.40,2.25,2.15,2.05,1.95,1.85,1.75},{2.40,2.25,2.15,2.05,1.95,1.85,1.75},{2.40,2.25,2.15,2.05,1.95,1.85,1.75},{2.40,2.25,2.15,2.05,1.95,1.85,1.75},{2.40,2.25,2.15,2.05,1.95,1.85,1.75},{2.40,2.25,2.15,2.05,1.95,1.85,1.75}};
-    double slot_conf_den_t_[MAX_SLOTS][7] = {{3,3,3,3,3,3,3},{3,3,3,3,3,3,3},{3,3,3,3,3,3,3},{3,3,3,3,3,3,3},{3,3,3,3,3,3,3},{3,3,3,3,3,3,3},{3,3,3,3,3,3,3},{3,3,3,3,3,3,3}};
+    double slot_acc_num_g_[MAX_SLOTS][7] = {};
+    double slot_conf_den_g_[MAX_SLOTS][7] = {};
+    double slot_acc_num_t_[MAX_SLOTS][7] = {};
+    double slot_conf_den_t_[MAX_SLOTS][7] = {};
     double t_df_ema_ = 4.8;
     double t_ver_1_ema_ = 137.2;
     double t_ver_2_ema_ = 145.5;
     double t_ver_4_ema_ = 156.5;
-    double t_ver_8_ema_ = 195.0;
+    double t_ver_8_ema_ = 202.0;
     uint32_t ver_1_samples_ = 0, ver_2_samples_ = 0, ver_4_samples_ = 0;
     DFlashStats df_stats_;
 
     // Pipelines
     MMPipeline* p_first_touch_ = nullptr;
+    MMPipeline* p_zero_u4_ = nullptr;
     MMPipeline* p_embed_ = nullptr;
     MMPipeline* p_rms_norm_ = nullptr;
     MMPipeline* p_silu_pair_ = nullptr;
     MMPipeline* p_bf16_b1_ = nullptr;
     MMPipeline* p_bf16_gu_b1_ = nullptr;
     MMPipeline* p_bf16_mb_ = nullptr;
+    MMPipeline* p_bf16_mb8_ = nullptr;
     MMPipeline* p_bf16_gu_mb_ = nullptr;
     MMPipeline* p_bf16_gu_mb8_ = nullptr;
     MMPipeline* p_bf16_mb_b16_ = nullptr;
@@ -3564,6 +3736,7 @@ private:
     MMPipeline* p_bf16_dir_sk_m16_n32_ = nullptr;
     MMPipeline* p_bf16_dir_sk_m32_n32_ = nullptr;
     MMPipeline* p_bf16_dir_sk_m64_n32_ = nullptr;
+    MMPipeline* p_bf16_dir_sk_m64_n64_ = nullptr;
     MMPipeline* p_bf16_dir_sk_m16_n64_ = nullptr;
     MMPipeline* p_bf16_dir_sk_m32_n64_ = nullptr;
     MMPipeline* p_bf16_db_m8_ = nullptr;

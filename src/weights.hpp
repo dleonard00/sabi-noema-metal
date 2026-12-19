@@ -12,6 +12,9 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "arena.hpp"
 #include "metal_bridge.h"
@@ -198,10 +201,43 @@ static inline void quantize_bf16_to_q4(const uint16_t* src, uint8_t* dst_w, uint
         uint8_t* wrow = dst_w + (size_t)r * k2;
         uint16_t* srow = dst_s + (size_t)r * kg;
         for (uint32_t g = 0; g < kg; ++g) {
+            const uint16_t* rp = row + g * 32u;
+            uint8_t* wg = wrow + g * 16u;
+#if defined(__aarch64__)
+            float32x4_t v0 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(rp +  0), 16));
+            float32x4_t v1 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(rp +  4), 16));
+            float32x4_t v2 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(rp +  8), 16));
+            float32x4_t v3 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(rp + 12), 16));
+            float32x4_t v4 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(rp + 16), 16));
+            float32x4_t v5 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(rp + 20), 16));
+            float32x4_t v6 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(rp + 24), 16));
+            float32x4_t v7 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(rp + 28), 16));
+            float32x4_t m0 = vmaxq_f32(vmaxq_f32(vabsq_f32(v0), vabsq_f32(v1)), vmaxq_f32(vabsq_f32(v2), vabsq_f32(v3)));
+            float32x4_t m1 = vmaxq_f32(vmaxq_f32(vabsq_f32(v4), vabsq_f32(v5)), vmaxq_f32(vabsq_f32(v6), vabsq_f32(v7)));
+            float amax = vmaxvq_f32(vmaxq_f32(m0, m1));
+            float sc = amax / 7.0f;
+            float inv = (sc > 0.0f) ? (7.0f / amax) : 0.0f;
+            srow[g] = f32_to_f16(sc);
+            float32x4_t vinv = vdupq_n_f32(inv);
+            int32x4_t vlo = vdupq_n_s32(-8), vhi = vdupq_n_s32(7), vbias = vdupq_n_s32(8);
+            auto pack4 = [&](float32x4_t a, float32x4_t b, uint8_t* out) {
+                int32x4_t qa = vaddq_s32(vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(a, vinv)), vlo), vhi), vbias);
+                int32x4_t qb = vaddq_s32(vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(b, vinv)), vlo), vhi), vbias);
+                int32x4_t pk = vorrq_s32(qa, vshlq_n_s32(qb, 4));
+                out[0] = (uint8_t)vgetq_lane_s32(pk, 0);
+                out[1] = (uint8_t)vgetq_lane_s32(pk, 1);
+                out[2] = (uint8_t)vgetq_lane_s32(pk, 2);
+                out[3] = (uint8_t)vgetq_lane_s32(pk, 3);
+            };
+            pack4(v0, v4, wg +  0);
+            pack4(v1, v5, wg +  4);
+            pack4(v2, v6, wg +  8);
+            pack4(v3, v7, wg + 12);
+#else
             float amax = 0.0f;
             float vals[32];
             for (int i = 0; i < 32; ++i) {
-                float v = bf16_to_f32(row[g * 32u + i]);
+                float v = bf16_to_f32(rp[i]);
                 vals[i] = v;
                 float a = std::fabs(v);
                 if (a > amax) amax = a;
@@ -209,7 +245,6 @@ static inline void quantize_bf16_to_q4(const uint16_t* src, uint8_t* dst_w, uint
             float sc = amax / 7.0f;
             float inv = (sc > 0.0f) ? (7.0f / amax) : 0.0f;
             srow[g] = f32_to_f16(sc);
-            uint8_t* wg = wrow + g * 16u;
             for (int j = 0; j < 16; ++j) {
                 int q0 = (int)std::lrintf(vals[j] * inv);
                 int q1 = (int)std::lrintf(vals[j + 16] * inv);
@@ -217,6 +252,7 @@ static inline void quantize_bf16_to_q4(const uint16_t* src, uint8_t* dst_w, uint
                 if (q1 > 7) q1 = 7; else if (q1 < -8) q1 = -8;
                 wg[j] = (uint8_t)((q0 + 8) | ((q1 + 8) << 4));
             }
+#endif
         }
     }
 }

@@ -629,6 +629,13 @@ void mm_enc_barrier(MMContext* ctx) {
                           visibilityOptions:MTL4VisibilityOptionDevice];
 }
 
+void mm_enc_blit_barrier(MMContext* ctx) {
+    if (!ctx || !ctx->encoder) return;
+    [ctx->encoder barrierAfterEncoderStages:(MTLStageBlit | MTLStageDispatch)
+                        beforeEncoderStages:(MTLStageBlit | MTLStageDispatch)
+                          visibilityOptions:MTL4VisibilityOptionDevice];
+}
+
 void mm_enc_dispatch_tg(MMContext* ctx, uint32_t gx, uint32_t gy, uint32_t gz,
                         uint32_t tx, uint32_t ty, uint32_t tz) {
     if (!ctx || !ctx->encoder) return;

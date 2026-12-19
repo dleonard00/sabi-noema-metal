@@ -310,7 +310,7 @@ struct SabiThinkState {
 // ============================================================================
 struct StreamEvent {
     enum Type { TOKENS, DONE } type = TOKENS;
-    int32_t toks[32] = {};
+    int32_t toks[64] = {};
     int n_toks = 0;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -533,7 +533,7 @@ public:
                     req->push_event(done);
                     continue;
                 }
-                if (plen <= 256u && bat_toks + plen <= SabiEngine::PREFILL_CHUNK && !eng->has_prefix_hit(req->prompt_ids)) {
+                if (plen <= 256u && bat_toks + plen <= eng->prefill_chunk() && !eng->has_prefix_hit(req->prompt_ids)) {
                     bat_reqs.push_back(std::move(req));
                     bat_toks += plen;
                 } else {
@@ -645,7 +645,7 @@ public:
 
     void run() {
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-        int32_t out_c1[32];
+        int32_t out_c1[64];
         int32_t cnt_c1 = 0;
         int32_t sids[SabiEngine::MAX_SLOTS];
         int32_t out_batch[SabiEngine::MAX_SLOTS * 16];
@@ -684,9 +684,9 @@ public:
                     rc = -1;
                 } else if (eng->dflash_enabled() && rem >= 2 && room >= 10u) {
                     std::vector<int32_t> em;
-                    em.reserve(16);
-                    int32_t bonus = eng->dflash2_step_slot((int)sid, r.cur_tok, r.temp, r.top_k, r.top_p, r.rng, em, (uint32_t)rem);
-                    cnt_c1 = std::min<int>((int)em.size(), rem);
+                    em.reserve(64);
+                    int32_t bonus = eng->dflash2_step_slot((int)sid, r.cur_tok, r.temp, r.top_k, r.top_p, r.rng, em, (uint32_t)std::min(rem, 64));
+                    cnt_c1 = std::min<int>((int)em.size(), std::min(rem, 64));
                     for (int i = 0; i < cnt_c1; ++i) out_c1[i] = em[i];
                     r.cur_tok = bonus;
                 } else {
@@ -1555,7 +1555,7 @@ int main(int argc, char** argv) {
     }
 
     NativeEngineWorker worker;
-    worker.start(&eng, slots);
+    worker.start(&eng, eng.num_slots());
 
     ServerCtx sc;
     sc.eng = &eng;

@@ -20,8 +20,10 @@ int main(int argc, char** argv) {
         else dflash_dir = argv[i];
     }
 
+    uint32_t test_slots = 1u;
+    if (const char* es = std::getenv("SABI_TEST_SLOTS")) test_slots = (uint32_t)std::max(1, std::atoi(es));
     sabi::SabiEngine eng;
-    if (!eng.init(model_dir, metallib, dflash_dir, 32768, 1)) return 1;
+    if (!eng.init(model_dir, metallib, dflash_dir, 32768, test_slots)) return 1;
 
     // Exact prompt_ids from Control 0 ("What is 17 * 23? Reply with just the number.")
     std::vector<int32_t> prompt = {
@@ -66,7 +68,7 @@ int main(int argc, char** argv) {
         df_toks.push_back(tok);
         cur = tok;
         auto td0 = std::chrono::steady_clock::now();
-        while (df_toks.size() < 16 && cur != 248044 && cur != 248046) {
+        while (df_toks.size() < 16 && df_toks.back() != 248044 && df_toks.back() != 248046) {
             std::vector<int32_t> em;
             cur = eng.dflash2_step_slot(0, cur, 0.0f, 0, 1.0f, rng, em);
             for (auto x : em) {
