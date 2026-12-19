@@ -92,8 +92,8 @@ int32_t sabi_step_c1(void* handle, int32_t slot, int32_t rem_tokens,
 
     if (eng.dflash_enabled() && rem_tokens >= 2 && room >= 10u) {
         std::vector<int32_t> em;
-        em.reserve(8);
-        int32_t bonus = eng.dflash2_step_slot(slot, r.cur_tok, r.temp, r.top_k, r.top_p, r.rng, em);
+        em.reserve(16);
+        int32_t bonus = eng.dflash2_step_slot(slot, r.cur_tok, r.temp, r.top_k, r.top_p, r.rng, em, (uint32_t)rem_tokens);
         int cnt = std::min<int>((int)em.size(), rem_tokens);
         for (int i = 0; i < cnt; ++i) emitted_out[i] = em[i];
         *emitted_cnt_out = cnt;

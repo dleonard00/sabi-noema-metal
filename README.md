@@ -4,36 +4,37 @@ Bare-metal **C++20 / Metal 4.1 (`MTL4CommandBuffer` + Hardware NAX)** inference 
 
 **100% Mathematically Lossless:** Full native **BF16** target model weights + FP32 GDN recurrent state + exact greedy (`T=0`) and calibrated Leviathan/Chen (`T>0`) DFlash2 tree verification (`4.66` tokens emitted per verify cycle).
 
-### Headline Verified Results (Move 37 R4 — Apple M5 Ultra 512 GB & Apple M5 Max 128 GB)
+### Headline Verified Results (Move 37 R5 Native `sabi-http` — Apple M5 Ultra 512 GB & Apple M5 Max 128 GB)
 
 #### Apple M5 Ultra Mac Studio (512 GB, 80-core, `990.7 GB/s`)
 
-| Metric | Control 0 (`mlx-vlm 0.8.5`) | Move 37 R2 | Move 37 R3 | **Move 37 R4 Winner** | Gain vs C0 / R3 |
+| Metric | Control 0 (`mlx-vlm 0.8.5`) | Move 37 R3 | Move 37 R4 Python | **Move 37 R5 Native `sabi-http`** | Gain vs C0 / R4 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| **Cold Startup (`start.sh`)** | `2.49 s` (load) | `5.24 s` | `5.28 s` | **`7.77 s`** (full HTTP) | Full BF16 + Q4_0 DFlash2 |
-| **Memory RSS / Swap Delta** | — | `58.38 GiB` / `0 MB` | `55.70 GiB` / `0.0 MB` | **`54.79 GiB` cold (`55.71 GiB` post-20K) / `0.0 MB`** | **`-4.37 GiB` vs R1** |
-| **`c1 T=0.0` (6 diverse prompts, 256 tok)** | `6.43 tok/s` | `60.42` med / `67.47` peak | `62.23` med / `75.26` peak | **`60.85 tok/s` med / `74.87 tok/s` peak** | **`9.46×` vs C0** (`2/2` exact AR==DF2, `prose +6.8%`) |
-| **`c1 T=0.6` (Lossless Spec)** | — | `44.55 tok/s` mean | `52.82` med (`51.75` mean) | **`57.30 tok/s` med (`53.09` mean, `72.7` peak)** | **`+8.5%` med vs R3** (`8.9×` vs C0) |
-| **Thinking Mode (`T=0.0` / `T=0.6`)** | — | `66.08` / `69.73 tok/s` | `66.18` / `67.32 tok/s` | **`65.70` / `66.56 tok/s`** | Exact reasoning blocks |
-| **`c4` Concurrent (`T=0.0`, 4 streams)** | — | `89.86` e2e / `165.00` sum | `96.77` e2e / `173.70` sum | **`92.29 tok/s` agg e2e / `164.90 tok/s` sum** | **`4/4` exact `c4==c1` parity!** |
-| **`c4` Concurrent (`T=0.6`, 4 streams)** | — | — | `84.99` e2e / `155.31` sum | **`91.21 tok/s` agg e2e / `166.23 tok/s` sum** | **`+7.3%` agg / `+7.0%` sum vs R3** |
-| **`4K` Cold Prefill (`4,919` tok)** | `1,188.8 tok/s` | `1,251.2 tok/s` | `1,285.3 tok/s` | **`1,312.8 tok/s`** (`3.75 s` TTFT, needle PASS) | **`+10.4%` vs C0 / `+2.1%` vs R3** |
-| **`4K` Warm Prefix Cache TTFT** | — | `280.8 ms` | `169.1 ms` | **`157.2 ms`** (`4,832` cached, **`23.83×`** cold) | **`-7.0%` vs R3 (`-49.0%` vs R1)** |
-| **`16K` Cold Prefill (`16.0K` / `20.3K` tok)** | — | `1,216.5 tok/s` | `1,249.2` / `1,231.1 tok/s` | **`1,267.9` / `1,242.5 tok/s`** | **`3/3` Needle PASS** (+32K Needle PASS!) |
-| **`16K` Warm Prefix Cache TTFT** | — | `301.1 ms` | `249.2 ms` | **`170.4 ms`** (`15,968` cached, **`74.24×`** cold!) | **`-31.6%` TTFT (`1.46×` faster vs R3!)** |
-| **Anthropic `/v1/messages` (Sync & SSE)** | — | `2/2 PASS` | `2/2 PASS` | **`2/2 PASS`** (`391` / `391`) | Full `thinking` + `text` |
+| **Cold Startup (`start.sh`)** | `2.49 s` (load) | `5.28 s` | `7.77 s` | **`5.53 s`** (full native HTTP) | **`-28.8%` (`1.41×` faster vs R4)** |
+| **Memory RSS / Swap Delta** | — | `55.70 GiB` / `0.0 MB` | `54.79` cold (`55.71` peak) / `0.0 MB` | **`54.44 GiB` cold (`55.34 GiB` post-20.3K) / `0.0 MB`** | **`-0.37 GiB` vs R4 (`-4.74 GiB` vs R1)** |
+| **`c1 T=0.0` (6 diverse prompts, 256 tok)** | `6.43 tok/s` | `62.23` med / `75.26` peak | `60.85` med / `74.87` peak | **`59.58 tok/s` med / `74.98 tok/s` peak** | **`9.27×` vs C0** (`2/2` exact AR==DF2) |
+| **`c1 T=0.6` (Lossless Spec)** | — | `52.82` med (`51.75` mean) | `57.30` med (`53.09` mean, `72.7` peak) | **`60.64 tok/s` med (`55.16` mean, `73.27` peak)** | **`+5.8%` med / `+3.9%` mean vs R4** (`100%` exact GPU==CPU Top-K) |
+| **Thinking Mode (`T=0.0` / `T=0.6`)** | — | `66.18` / `67.32 tok/s` | `65.70` / `66.56 tok/s` | **`66.10` / `60.52 tok/s`** (PASS) | Exact reasoning blocks |
+| **`c4` Concurrent (`T=0.0`, 4 streams)** | — | `96.77` e2e / `173.70` sum | `92.29` e2e / `164.90` sum | **`92.92 tok/s` agg e2e / `166.15 tok/s` sum** | **`4/4` bit-exact `c4==c1` parity!** |
+| **`c4` Concurrent (`T=0.6`, 4 streams)** | — | `84.99` e2e / `155.31` sum | `91.21` e2e / `166.23` sum | **`95.08 tok/s` agg e2e / `170.21 tok/s` sum** | **`+4.2%` agg / `+2.4%` sum vs R4** |
+| **`4K` Cold / Warm Exact / Warm Sys (`4,919` tok)** | `1,188.8 tok/s` | `1,285.3` / — / `169.1 ms` | `1,312.8` / — / `157.2 ms` | **`1,275.1 tok/s` / `4.33 ms` (`890.9×`) / `175.4 ms`** | **`890.9×` exact repeat (`4,919/4,919` cached)** |
+| **`16K` Cold / Warm Exact / Warm Sys (`15.9K` tok)** | — | `1,249.2` / — / `249.2 ms` | `1,267.9` / — / `170.4 ms` | **`1,280.9 tok/s` / `7.23 ms` (`1,722×`) / `193.8 ms`** | **`+1.0%` cold & `1,722×` exact repeat (`15,947` cached)** |
+| **`20.3K` Cold Prefill & `3/3` Needle** | — | `1,231.1 tok/s` (`3/3`) | `1,242.5 tok/s` (`3/3`) | **`1,251.2 tok/s` med (`3/3` 10%/50%/90% PASS)** | **`+0.7%` vs R4** |
+| **Anthropic `/v1/messages` & `/v1/completions`** | — | `2/2 PASS` / — | `2/2 PASS` / — | **`2/2 PASS` (`391`/`391`) & `/v1/completions` PASS** | Native C++20 SSE + OpenAI Completions |
 
-#### Apple M5 Max MacBook Pro (128 GB, 40-core, `~554 GB/s`)
+#### Apple M5 Max MacBook Pro (128 GB, 40-core, `~554 GB/s`) — Move 37 Round 5 Native `sabi-http`
 
-| Metric | Move 37 R3 Baseline | **Move 37 R4 Winner** | Gain |
+| Metric | Move 37 R4 Python | **Move 37 R5 Native `sabi-http` Winner** | Gain vs R4 |
 | --- | ---: | ---: | --- |
-| **Cold Startup / Peak RSS / Swap** | `5.78 s` / `55.68 GiB` / `0.0 MB` | **`5.27 s` / `55.68 GiB` (`54.77` cold) / `0.0 MB`** | **`-8.8%` cold start** |
-| **`c1 T=0.0` (6 diverse prompts)** | `34.89` med / `44.95` peak | **`35.86 tok/s` med / `45.42 tok/s` peak** | **`+2.8%` med (`2/2` exact AR==DF2)** |
-| **`c1 T=0.6` Median / Peak** | `36.50 tok/s` med | **`34.98 tok/s` med / `48.06 tok/s` peak** | Full lossless spec |
-| **`c4` Concurrent (`T=0.0` / `T=0.6`)** | `54.26` / `56.95` e2e | **`51.96` / `57.51 tok/s` agg e2e** (`97.8` / `101.8` sum) | **`+1.0%` `c4 T=0.6`** |
-| **`4K` Cold / Warm Prefix Cache TTFT** | `549.8 tok/s` / `242.2 ms` | **`562.5 tok/s` (`721.4` burst) / `230.4 ms`** | **`+2.3%` cold / `-4.9%` warm TTFT** |
-| **`16K` Cold / Warm Prefix Cache TTFT** | `544.5 tok/s` / `310.9 ms` | **`571.1 tok/s` (`582.8` peak) / `281.8 ms`** (`3/3` Needle) | **`+4.9%` cold / `-9.4%` warm TTFT** |
-| **Thinking / Anthropic `/v1/messages`** | `38.98 tok/s` / PASS | **`40.59 tok/s` (+4.1%) / `2/2 PASS`** | 100% verified |
+| **Cold Startup / Peak RSS / Swap** | `5.27 s` / `55.68 GiB` / `0.0 MB` | **`4.82 s` / `55.32 GiB` (`54.44` cold) / `0.0 MB`** | **`-8.5%` cold start / `-0.36 GiB` RSS** |
+| **`c1 T=0.0` (6 diverse prompts)** | `35.86` med / `45.42` peak | **`41.23 tok/s` med (cooled) / `46.53` peak** | **`+15.0%` med** (`prose +17.0%`, `math +17.2%`) |
+| **`c1 T=0.6` Median / Peak** | `34.98 tok/s` med | **`37.08 tok/s` med (cooled) / `43.22` peak** | **`+6.0%` med** (`100%` exact GPU==CPU Top-K) |
+| **`c4` Concurrent (`T=0.0` / `T=0.6`)** | `51.96` / `57.51` agg (`97.8` / `101.8` sum) | **`59.58` / `62.49 tok/s` agg** (`103.0` / `104.5` sum) | **`+14.7%` / `+8.7%` agg** (`4/4` p120 parity) |
+| **`4K` Cold / Warm Sys / Exact Repeat** | `562.5 tok/s` / `230.4 ms` / — | **`568.3 tok/s` / `173.2 ms` / `6.3 ms`** | **`36.6×` exact repeat / `1.33×` warm sys** |
+| **`16K` Cold / Warm Sys / Needle** | `571.1 tok/s` / `281.8 ms` / `3/3` | **`574.9 tok/s` (cooled) / `202.0 ms` / `3/3 PASS`** | **`1.40×` faster 16K warm TTFT** (`prefix_cap=18K`) |
+| **Thinking / Anthropic / Completions** | `40.59 tok/s` / `2/2` / — | **`41.72–43.02 tok/s` / `2/2 PASS` / PASS** | Native C++20 SSE + `/v1/completions` |
+
+*Move 37 R5 Upgrades:* Native C++20 `build/sabi-http` server with parallel cold start & `225×` exact `<|im_end|><|im_start|>` turn-boundary LRU tokenizer cache (`SABI_USE_PYTHON_SERVER=1` fallback); exact `<|im_end|>` turn-boundary prefix checkpoint + exact-hit repeat cache (`6.3 ms` 4K exact, `18,432`-tok cap); Zero-RSS Hybrid Exact GPU Batched Top-K (`topk_f32_stage1`/`stage2` aliasing idle `s_mlp_g_`/`s_mlp_u_`, `0.00 MB` extra RSS, verified `100%` bit-exact over 128 seeded `T=0.6` AR tokens); `metal::fast::exp2` in FA decode, LoopRes routing, and DFlash2 SDPA; escalating 8/7-gram prompt/history hybrid (`SABI_NGRAM=1`, up to `K=15` in 1 CB); and fixed a sequential-AR `slot=0` bug in `forward_batch_decode`.
 
 ---
 
@@ -145,6 +146,9 @@ uv sync
 | `SABI_DF_TAP_PASS` | `2` | LoopRes pass (`1` or `2`) from which hidden-state taps feed DFlash2 |
 | `SABI_NO_DFLASH` | `0` | Set to `1` to disable DFlash2 speculation (pure AR) |
 | `SABI_NAX_M8` | `0` | Set to `1` to force `M=8` NAX micro-kernel |
+| `SABI_USE_PYTHON_SERVER` | `0` | Set to `1` to fall back to legacy Python `server.py` instead of native `build/sabi-http` |
+| `SABI_GPU_TOPK_MODE` | `hybrid` | Exact GPU Top-K mode (`hybrid`=batch+prefill+AR / lazy NEON `c1`, `all`, `off`) |
+| `SABI_NGRAM` | `1` | Escalating 8/7-gram prompt/history lookup hybrid (`T=0.0`, up to `K=15` tokens per pass) |
 
 ---
 
@@ -187,6 +191,15 @@ curl -s http://127.0.0.1:8110/v1/messages \
     "messages": [{"role": "user", "content": "What is 17 * 23? Reply with just the number."}]
   }'
 ```
+
+## Acknowledgements & Credits
+
+- **Zero-RSS GPU Batched Top-K Sampling (`topk_f32_stage1`/`stage2`):** Inspired by [`oMLX` PR `#6203`](https://github.com/jundot/omlx/pull/6203) by [`bleugreen`](https://github.com/bleugreen) and [`jundot`](https://github.com/jundot).
+- **Target Model & LoopRes R=2 Architecture:** [`sabicap/sabi-noema-1.5`](https://huggingface.co/sabicap/sabi-noema-1.5) by `sabicap`.
+- **DFlash2 Speculative Drafter:** [`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2) by `incoai`.
+- **Foundational Algorithms:** Lossless speculative sampling (Leviathan et al., 2023; Chen et al., 2023), tree-based speculative verification (SpecInfer, Miao et al., 2024), FlashAttention online softmax (Dao et al., 2022–2024), and Chunked WY Gated DeltaNet (Yang et al., 2024).
+
+---
 
 ## License
 

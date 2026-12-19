@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Control script for Sabi-Noema-1.5 Bare-Metal Metal 4.1 Engine (BF16 LoopRes R=2 + Q4_0 DFlash2 + Adaptive 4-Branch Tree).
+# Control script for Sabi-Noema-1.5 Bare-Metal Metal 4.1 Engine (BF16 LoopRes R=2 + Q4_0 DFlash2 + Adaptive 4-Branch Tree + Native C++20 HTTP Server).
 set -euo pipefail
 
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -9,6 +9,7 @@ cd "$DIR"
 HOST="${SABI_HOST:-${HOST:-0.0.0.0}}"
 PORT="${SABI_PORT:-${PORT:-8110}}"
 MAX_CTX="${SABI_MAX_CTX:-${MAX_CTX:-32768}}"
+MODEL_NAME="${SABI_MODEL_NAME:-${MODEL_NAME:-sabi-noema-1.5}}"
 detect_dir() {
   for p in "$@"; do
     if [[ -n "$p" && -d "$p" ]]; then echo "$p"; return 0; fi
@@ -24,6 +25,7 @@ elif [[ -n "${DRAFT_DIR:-}" ]]; then DFLASH_DIR="$DRAFT_DIR"
 else DFLASH_DIR="$(detect_dir "$HOME/apps/ai/models/incoai/Qwen3.8-27B-DFlash2" "/Users/Shared/ai/models/incoai/Qwen3.8-27B-DFlash2" "$HOME/models/incoai/Qwen3.8-27B-DFlash2")"
 fi
 PYTHON_BIN="${SABI_PYTHON:-${DIR}/.venv/bin/python}"
+export SABI_PYTHON="$PYTHON_BIN"
 LOG_DIR="$DIR/logs"
 mkdir -p "$LOG_DIR"
 LOG_FILE="$LOG_DIR/server-${PORT}.log"
@@ -36,7 +38,7 @@ export SABI_MAX_TREE_BR="${SABI_MAX_TREE_BR:-4}"
 
 usage() {
   cat <<EOF
-Usage: $0 {start|stop|restart|status|run|--help} [extra server.py flags...]
+Usage: $0 {start|stop|restart|status|run|--help} [extra server flags...]
 
 Environment variables:
   MODEL_DIR / SABI_MODEL_DIR    Target model directory (default: \$HOME/models/sabicap/sabi-noema-1.5)
@@ -47,6 +49,9 @@ Environment variables:
   SABI_MAX_TREE_BR              Max speculative tree branches 1..4 (default: 4)
   SABI_DFLASH_TAU               DFlash2 early-exit threshold (default: 0.0)
   SABI_DF_TAP_PASS              LoopRes hidden-state tap pass 1 or 2 (default: 2)
+  SABI_GPU_TOPK_MODE            Exact GPU Top-K mode: hybrid (default), all, or off
+  SABI_NGRAM                    Escalating 8/7-gram prompt/history lookup hybrid 1/0 (default: 1)
+  SABI_USE_PYTHON_SERVER        Set to 1 to fall back to legacy Python server.py
   SABI_NO_DFLASH                Set to 1 to disable DFlash2 speculation
   SABI_NAX_M8                   Set to 1 to enable M=8 NAX micro-kernel
 EOF
@@ -56,8 +61,38 @@ ensure_env() {
   if [[ ! -d "$DIR/.venv" && -z "${SABI_PYTHON:-}" ]]; then
     uv sync
   fi
-  if [[ ! -f "$DIR/build/libsabi_metal.dylib" ]]; then
-    make -j8 metallib && make -j8 dylib
+  if [[ "${SABI_USE_PYTHON_SERVER:-0}" == "1" ]]; then
+    if [[ ! -f "$DIR/build/libsabi_metal.dylib" ]]; then
+      make -j8 dylib
+    fi
+  else
+    if [[ ! -x "$DIR/build/sabi-http" ]]; then
+      make -j8 http dylib
+    fi
+  fi
+  if [[ -f "$DIR/build/sabi.metallib" ]]; then
+    METALLIB_PATH="$DIR/build/sabi.metallib"
+  else
+    METALLIB_PATH="$DIR/metal/kernels_sabi.metal"
+  fi
+}
+
+build_cmd() {
+  if [[ "${SABI_USE_PYTHON_SERVER:-0}" == "1" ]]; then
+    CMD=("$PYTHON_BIN" "$DIR/server.py"
+      --host "$HOST" --port "$PORT"
+      --model-dir "$MODEL_DIR"
+      --dflash-dir "$DFLASH_DIR"
+      --max-ctx "$MAX_CTX"
+      --model-name "$MODEL_NAME" "$@")
+  else
+    CMD=("$DIR/build/sabi-http"
+      --host "$HOST" --port "$PORT"
+      --model-dir "$MODEL_DIR"
+      --dflash-dir "$DFLASH_DIR"
+      --metallib "$METALLIB_PATH"
+      --max-ctx "$MAX_CTX"
+      --model-name "$MODEL_NAME" "$@")
   fi
 }
 
@@ -66,16 +101,12 @@ url_ready() { curl -sf -m 3 "${URL}/health" >/dev/null 2>&1; }
 cmd_start() {
   if url_ready; then echo "sabi-noema-metal already running at ${URL}"; return 0; fi
   ensure_env
-  nohup "$PYTHON_BIN" "$DIR/server.py" \
-    --host "$HOST" --port "$PORT" \
-    --model-dir "$MODEL_DIR" \
-    --dflash-dir "$DFLASH_DIR" \
-    --max-ctx "$MAX_CTX" "$@" \
-    </dev/null >>"$LOG_FILE" 2>&1 &
+  build_cmd "$@"
+  nohup "${CMD[@]}" </dev/null >>"$LOG_FILE" 2>&1 &
   echo $! >"$PID_FILE"
-  for _ in $(seq 1 60); do
+  for _ in $(seq 1 120); do
     if url_ready; then echo "sabi-noema-metal ready at ${URL}"; return 0; fi
-    sleep 0.5
+    sleep 0.2
   done
   echo "ERROR: sabi-noema-metal did not become ready on ${URL}" >&2
   tail -n 30 "$LOG_FILE" >&2 || true
@@ -109,11 +140,8 @@ case "${1:-}" in
   run)
     shift
     ensure_env
-    exec "$PYTHON_BIN" "$DIR/server.py" \
-      --host "$HOST" --port "$PORT" \
-      --model-dir "$MODEL_DIR" \
-      --dflash-dir "$DFLASH_DIR" \
-      --max-ctx "$MAX_CTX" "$@"
+    build_cmd "$@"
+    exec "${CMD[@]}"
     ;;
   *) usage >&2; exit 2 ;;
 esac
