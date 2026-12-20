@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <functional>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -301,11 +302,11 @@ struct SabiWeights {
         bool add_one_bf16 = false;
     };
 
-    static bool run_copy_jobs(const std::vector<CopyJob>& jobs) {
+    static bool run_copy_jobs(const std::vector<CopyJob>& jobs, unsigned max_threads = 16) {
         if (jobs.empty()) return true;
         std::atomic<size_t> next{0};
         std::atomic<bool> ok{true};
-        unsigned nthreads = std::min<unsigned>(12, std::max<unsigned>(4, std::thread::hardware_concurrency()));
+        unsigned nthreads = std::min<unsigned>(max_threads, std::max<unsigned>(4, std::thread::hardware_concurrency()));
         std::vector<std::thread> workers;
         workers.reserve(nthreads);
         for (unsigned t = 0; t < nthreads; ++t) {
@@ -346,7 +347,8 @@ struct SabiWeights {
     }
 
     bool load(const std::string& model_dir, const std::string& dflash_dir,
-              MetalArena& arena, MMPipeline* first_touch_pso) {
+              MetalArena& arena, MMPipeline* first_touch_pso,
+              const std::function<void()>& on_parallel_during_pread = nullptr) {
         auto t0 = std::chrono::steady_clock::now();
         SafetensorsIndex idx;
         if (!idx.load_directory(model_dir)) {
@@ -450,7 +452,13 @@ struct SabiWeights {
 
         // Commit base slabs + GPU first-touch BEFORE parallel pread!
         arena.commit_and_first_touch(first_touch_pso);
-        if (!run_copy_jobs(jobs)) {
+        // Move 37 R9 Parallel Boot Pipeline: overlap KV/runtime arena alloc + Metal 4 residency commit (~1.96s)
+        // with pure POSIX pread (zero Metal API calls in run_copy_jobs)!
+        std::thread bg_rt;
+        if (on_parallel_during_pread) bg_rt = std::thread(on_parallel_during_pread);
+        bool copy_ok = run_copy_jobs(jobs, on_parallel_during_pread ? 14u : 16u);
+        if (bg_rt.joinable()) bg_rt.join();
+        if (!copy_ok) {
             fprintf(stderr, "[weights] Parallel pread failed\n");
             return false;
         }
@@ -637,7 +645,7 @@ private:
 
         // Parallel Q4_0 quantization of DFlash2 5L + fc_w + draft lm_head (~0.35s across 16 CPU threads!)
         std::atomic<size_t> qnext{0};
-        unsigned nthreads = std::min<unsigned>(12, std::max<unsigned>(4, std::thread::hardware_concurrency()));
+        unsigned nthreads = std::min<unsigned>(16, std::max<unsigned>(4, std::thread::hardware_concurrency()));
         std::vector<std::thread> qw;
         for (unsigned t = 0; t < nthreads; ++t) {
             qw.emplace_back([&]() {

@@ -310,7 +310,7 @@ struct SabiThinkState {
 // ============================================================================
 struct StreamEvent {
     enum Type { TOKENS, DONE } type = TOKENS;
-    int32_t toks[64] = {};
+    int32_t toks[128] = {};
     int n_toks = 0;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -497,13 +497,13 @@ public:
                 if (stop_flag.load()) return;
                 if (pending.empty()) break;
 
-                // Zero-penalty burst coalescing: 0.00ms on c1 (open_conns<=1 & inflight_tok==0); packs c2..c8 bursts!
+                // Zero-penalty burst coalescing: 0.00ms on c1 (open_conns<=1 & inflight_tok==0); packs c2..c32 bursts!
                 uint32_t oc = open_conns.load(std::memory_order_acquire);
                 uint32_t target_bat = std::min((uint32_t)free_slots.size(), std::max(oc, 1u));
                 if (pending.size() < free_slots.size() &&
                     (inflight_tok.load(std::memory_order_acquire) > 0u || (active.empty() && pending.size() < target_bat))) {
                     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(
-                        inflight_tok.load(std::memory_order_acquire) > 0u ? 28 : 4);
+                        inflight_tok.load(std::memory_order_acquire) > 0u ? 45 : 4);
                     while (!stop_flag.load() && pending.size() < free_slots.size()) {
                         uint32_t itok = inflight_tok.load(std::memory_order_acquire);
                         uint32_t cur_oc = open_conns.load(std::memory_order_acquire);
@@ -604,8 +604,10 @@ public:
             }
 
             for (auto& req : single_reqs) {
-                uint32_t sid = free_slots.front();
-                free_slots.erase(free_slots.begin());
+                uint32_t sid = eng->pick_best_slot(free_slots, req->prompt_ids);
+                auto fit = std::find(free_slots.begin(), free_slots.end(), sid);
+                if (fit != free_slots.end()) free_slots.erase(fit);
+                else { sid = free_slots.front(); free_slots.erase(free_slots.begin()); }
                 uint32_t plen = (uint32_t)req->prompt_ids.size();
                 auto& r = rt[sid];
                 r.active = true;
@@ -645,7 +647,7 @@ public:
 
     void run() {
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-        int32_t out_c1[64];
+        int32_t out_c1[128];
         int32_t cnt_c1 = 0;
         int32_t sids[SabiEngine::MAX_SLOTS];
         int32_t out_batch[SabiEngine::MAX_SLOTS * 16];
@@ -684,9 +686,9 @@ public:
                     rc = -1;
                 } else if (eng->dflash_enabled() && rem >= 2 && room >= 10u) {
                     std::vector<int32_t> em;
-                    em.reserve(64);
-                    int32_t bonus = eng->dflash2_step_slot((int)sid, r.cur_tok, r.temp, r.top_k, r.top_p, r.rng, em, (uint32_t)std::min(rem, 64));
-                    cnt_c1 = std::min<int>((int)em.size(), std::min(rem, 64));
+                    em.reserve(128);
+                    int32_t bonus = eng->dflash2_step_slot((int)sid, r.cur_tok, r.temp, r.top_k, r.top_p, r.rng, em, (uint32_t)std::min(rem, 128));
+                    cnt_c1 = std::min<int>((int)em.size(), std::min(rem, 128));
                     for (int i = 0; i < cnt_c1; ++i) out_c1[i] = em[i];
                     r.cur_tok = bonus;
                 } else {

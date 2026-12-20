@@ -5,6 +5,7 @@ Move 37 R5: Exact full-prompt & <|im_end|><|im_start|> turn-boundary LRU cache
 (100% bit-exact BPE additivity across special tokens -> 225x faster 16K warm tokenization!).
 Supports OpenAI /v1/chat/completions, OpenAI /v1/completions, and Anthropic /v1/messages.
 """
+import bisect
 from collections import OrderedDict
 import json
 import sys
@@ -22,6 +23,7 @@ def main():
     tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
     full_cache: OrderedDict[str, list[int]] = OrderedDict()
     pref_cache: OrderedDict[str, list[int]] = OrderedDict()
+    lcp_cache: list[tuple[str, list[int], list[int]]] = []
     MAX_CACHE = 16
 
     def encode_cached(rendered: str) -> list[int]:
@@ -29,7 +31,7 @@ def main():
         if hit is not None:
             full_cache.move_to_end(rendered)
             return hit
-        # Exact turn-boundary prefix split (special tokens <|im_end|><|im_start|> prevent BPE merges)
+        # 1. Exact turn-boundary prefix split (<|im_end|><|im_start|> special tokens prevent BPE merges)
         ids = None
         if len(rendered) >= 1024:
             last_b = rendered.rfind(TURN_BOUNDARY)
@@ -47,8 +49,46 @@ def main():
                     if len(pref_cache) > MAX_CACHE:
                         pref_cache.popitem(last=False)
                     ids = p_ids + tok.encode(rendered[sp:], add_special_tokens=False)
+        # 2. Move 37 R9: Offset-mapped newline-invariant LCP prefix cache (for single-turn / completions!)
+        if ids is None and len(rendered) >= 1024:
+            best_cut = 0
+            best_entry = None
+            for entry in reversed(lcp_cache):
+                pt, pids, pends = entry
+                lim = min(len(pt), len(rendered))
+                if lim <= 512 or pt[:256] != rendered[:256]:
+                    continue
+                lo, hi = 256, lim
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    if pt[:mid] == rendered[:mid]:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                if lo > best_cut:
+                    best_cut = lo
+                    best_entry = entry
+            if best_entry is not None and best_cut >= 512:
+                pt, pids, pends = best_entry
+                search_end = min(best_cut, len(pt) - 1, len(rendered) - 1)
+                cut = pt.rfind("\n", 0, search_end) + 1
+                while cut >= 512:
+                    if pt[cut] not in ("\n", "\r") and rendered[cut] not in ("\n", "\r"):
+                        k = bisect.bisect_left(pends, cut)
+                        if k < len(pends) and pends[k] == cut:
+                            ids = pids[:k + 1] + tok.encode(rendered[cut:], add_special_tokens=False)
+                            break
+                    cut = pt.rfind("\n", 0, cut - 1) + 1
         if ids is None:
-            ids = tok.encode(rendered, add_special_tokens=False)
+            if len(rendered) >= 1024:
+                enc = tok(rendered, add_special_tokens=False, return_offsets_mapping=True)
+                ids = enc["input_ids"]
+                ends = [o[1] for o in enc["offset_mapping"]]
+                lcp_cache.append((rendered, ids, ends))
+                if len(lcp_cache) > 4:
+                    lcp_cache.pop(0)
+            else:
+                ids = tok.encode(rendered, add_special_tokens=False)
         full_cache[rendered] = ids
         if len(full_cache) > MAX_CACHE:
             full_cache.popitem(last=False)
@@ -73,7 +113,7 @@ def main():
                 prompt = body.get("prompt", "")
                 if isinstance(prompt, list):
                     prompt = prompt[0] if prompt else ""
-                ids = tok.encode(str(prompt), add_special_tokens=False)
+                ids = encode_cached(str(prompt))
                 in_thinking = False
             else:
                 messages = list(body.get("messages") or [])
