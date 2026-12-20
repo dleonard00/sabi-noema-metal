@@ -444,12 +444,6 @@ struct SabiWeights {
             if (!alloc_job(pfx + "mlp.down_proj.weight", H * I * 2, L.down_proj)) return false;
         }
 
-        // Load LoopRes adapter (23 tiny BF16 tensors -> converted to exact FP32!)
-        if (!load_loopres_adapter(model_dir + "/loopres_adapter", arena)) {
-            fprintf(stderr, "[weights] Failed to load LoopRes adapter!\n");
-            return false;
-        }
-
         // Commit base slabs + GPU first-touch BEFORE parallel pread!
         arena.commit_and_first_touch(first_touch_pso);
         // Move 37 R9 Parallel Boot Pipeline: overlap KV/runtime arena alloc + Metal 4 residency commit (~1.96s)
@@ -463,13 +457,20 @@ struct SabiWeights {
             return false;
         }
 
-        // Load optional DFlash2 drafter + quantize 5L & draft lm_head to Q8_0!
+        // Load optional DFlash2 drafter + quantize 5L & draft lm_head to Q4_0!
         if (!dflash_dir.empty()) {
             if (!load_dflash2(dflash_dir, arena, first_touch_pso)) {
                 fprintf(stderr, "[weights] WARNING: DFlash2 load failed from %s (continuing without DFlash2)\n",
                         dflash_dir.c_str());
             }
         }
+
+        // Load LoopRes adapter AFTER all first_touch_stripe calls (zero risk of overwriting FP32 adapter weights!)
+        if (!load_loopres_adapter(model_dir + "/loopres_adapter", arena)) {
+            fprintf(stderr, "[weights] Failed to load LoopRes adapter!\n");
+            return false;
+        }
+        arena.commit_lazy();
 
         auto t1 = std::chrono::steady_clock::now();
         double sec = std::chrono::duration<double>(t1 - t0).count();

@@ -96,6 +96,10 @@ int mm_cmd_submit_and_wait(MMContext* ctx, MMCommitTiming* timing);
 // Async submit + separate wait (for overlapping CPU/RDMA work)
 uint64_t mm_cmd_submit_async(MMContext* ctx);
 int mm_cmd_wait_ticket(MMContext* ctx, uint64_t ticket);
+// Metal 4 MTLSharedEvent zero-bubble GPU-side CB chaining (encode next CB while previous executes!)
+uint64_t mm_cmd_submit_event(MMContext* ctx);
+void mm_cmd_queue_wait_event(MMContext* ctx, uint64_t ticket);
+int mm_cmd_wait_event(MMContext* ctx, uint64_t ticket);
 // Pin thread/process to Apple Silicon USER_INTERACTIVE QoS (prevents background/SSH E-core throttling)
 void mm_set_qos_interactive(void);
 

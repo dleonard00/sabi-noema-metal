@@ -698,6 +698,53 @@ kernel void gemm_bf16_nax_96x64(device bfloat* A [[buffer(0)]], device bfloat* B
     gemm_bf16_nax_direct_impl<96, 64, 4>(A, B, aux, C, p, tgid);
 }
 
+// Move 37 R10: N-outer, M-inner Swizzled Direct-Device BF16 NAX (shares weight B in L2/SLC across M tiles!)
+template <int TM, int TN, int NSG>
+inline void gemm_bf16_nax_swiz_impl(
+    device bfloat* A, device bfloat* B, device const bfloat* aux, device void* C,
+    constant Bf16NaxParams& p, uint2 tgid
+) {
+    uint num_nx = (uint)((p.N + TN - 1) / TN);
+    int32_t m0 = (int32_t)tgid.x * TM;
+    int32_t n0 = (int32_t)stripe_tile_id(tgid.y, num_nx) * TN;
+    if (m0 >= p.M || n0 >= p.N) return;
+    auto tA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(A, dextents<int32_t, 2>(p.K, p.M));
+    auto tB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(B, dextents<int32_t, 2>(p.K, p.N));
+    constexpr auto desc = matmul2d_descriptor(TM, TN, dynamic_length_v<int>, false, true, false);
+    matmul2d<desc, execution_simdgroups<NSG>> op;
+    auto mA = tA.slice(0, m0);
+    auto mB = tB.slice(0, n0);
+    auto cT = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
+    op.run(mA, mB, cT);
+    bool is_bf = (p.flags & 1u) != 0u;
+    bool add_r = (p.flags & 2u) != 0u;
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            int32_t col = n0 + (int32_t)idx[0], row = m0 + (int32_t)idx[1];
+            if (row < p.M && col < p.N) {
+                uint64_t off = (uint64_t)row * (uint64_t)p.N + (uint64_t)col;
+                float v = cT[i];
+                if (add_r) v += (float)aux[off];
+                if (is_bf) ((device bfloat*)C)[off] = (bfloat)v;
+                else       ((device float*)C)[off]  = v;
+            }
+        }
+    }
+}
+
+kernel void gemm_bf16_nax_swiz_128x128(device bfloat* A [[buffer(0)]], device bfloat* B [[buffer(1)]],
+    device const bfloat* aux [[buffer(2)]], device void* C [[buffer(3)]],
+    constant Bf16NaxParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]]) {
+    gemm_bf16_nax_swiz_impl<128, 128, 8>(A, B, aux, C, p, tgid);
+}
+kernel void gemm_bf16_nax_swiz_64x128(device bfloat* A [[buffer(0)]], device bfloat* B [[buffer(1)]],
+    device const bfloat* aux [[buffer(2)]], device void* C [[buffer(3)]],
+    constant Bf16NaxParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]]) {
+    gemm_bf16_nax_swiz_impl<64, 128, 4>(A, B, aux, C, p, tgid);
+}
+
 // Move 37 R3: Direct-Device Split-K BF16 NAX (0 barriers, 0 TG mem, hardware-pipelined DMA + full Split-K occupancy!)
 template <int TM, int TN, int NSG>
 inline void gemm_bf16_dir_sk_impl(
@@ -774,21 +821,21 @@ kernel void gemm_bf16_dir_sk_m64_n64(device bfloat* A [[buffer(0)]], device bflo
     gemm_bf16_dir_sk_impl<64, 64, 4>(A, B, Cpart, p, tgid);
 }
 
-// Move 37 R8: Single-Pass Direct-Tensor Fused gate_up + SiLU 4-SG NAX for B=9..16 (0 KB TG, 0 barriers, -5.0% faster, 0.000000 diff!)
-kernel void gemm_bf16_gu_silu_dir_m16_n64(
-    device bfloat* A [[buffer(0)]], device bfloat* Bg [[buffer(1)]],
-    device bfloat* Bu [[buffer(2)]], device bfloat* Y [[buffer(3)]],
-    constant Bf16NaxParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]]
+// Move 37 R8+R10: Single-Pass Direct-Tensor Fused gate_up + SiLU BF16 NAX (0-ULP exact BF16 rounding, eliminates s_mlp_u_ & 96 silu_pair launches!)
+template <int TM, int TN, int NSG, bool SWIZ>
+inline void gemm_bf16_gu_silu_dir_impl(
+    device bfloat* A, device bfloat* Bg, device bfloat* Bu, device bfloat* Y,
+    constant Bf16NaxParams& p, uint2 tgid
 ) {
-    uint num_nx = (uint)((p.N + 63) >> 6);
-    int32_t n0 = (int32_t)stripe_tile_id(tgid.x, num_nx) * 64;
-    int32_t m0 = (int32_t)tgid.y * 16;
+    uint num_nx = (uint)((p.N + TN - 1) / TN);
+    int32_t m0 = (int32_t)(SWIZ ? tgid.x : tgid.y) * TM;
+    int32_t n0 = (int32_t)stripe_tile_id(SWIZ ? tgid.y : tgid.x, num_nx) * TN;
     if (m0 >= p.M || n0 >= p.N) return;
     auto tA  = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(A,  dextents<int32_t, 2>(p.K, p.M));
     auto tBg = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(Bg, dextents<int32_t, 2>(p.K, p.N));
     auto tBu = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(Bu, dextents<int32_t, 2>(p.K, p.N));
-    constexpr auto desc = matmul2d_descriptor(16, 64, dynamic_length_v<int>, false, true, false);
-    matmul2d<desc, execution_simdgroups<4>> op;
+    constexpr auto desc = matmul2d_descriptor(TM, TN, dynamic_length_v<int>, false, true, false);
+    matmul2d<desc, execution_simdgroups<NSG>> op;
     auto mA = tA.slice(0, m0); auto mBg = tBg.slice(0, n0); auto mBu = tBu.slice(0, n0);
     auto cG = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mBg), float>();
     auto cU = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mBu), float>();
@@ -804,6 +851,27 @@ kernel void gemm_bf16_gu_silu_dir_m16_n64(
             }
         }
     }
+}
+
+kernel void gemm_bf16_gu_silu_dir_m96_n64(device bfloat* A [[buffer(0)]], device bfloat* Bg [[buffer(1)]],
+    device bfloat* Bu [[buffer(2)]], device bfloat* Y [[buffer(3)]],
+    constant Bf16NaxParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]]) {
+    gemm_bf16_gu_silu_dir_impl<96, 64, 4, false>(A, Bg, Bu, Y, p, tgid);
+}
+kernel void gemm_bf16_gu_silu_dir_m128_n64(device bfloat* A [[buffer(0)]], device bfloat* Bg [[buffer(1)]],
+    device bfloat* Bu [[buffer(2)]], device bfloat* Y [[buffer(3)]],
+    constant Bf16NaxParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]]) {
+    gemm_bf16_gu_silu_dir_impl<128, 64, 4, false>(A, Bg, Bu, Y, p, tgid);
+}
+kernel void gemm_bf16_gu_silu_dir_swiz_64x64(device bfloat* A [[buffer(0)]], device bfloat* Bg [[buffer(1)]],
+    device bfloat* Bu [[buffer(2)]], device bfloat* Y [[buffer(3)]],
+    constant Bf16NaxParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]]) {
+    gemm_bf16_gu_silu_dir_impl<64, 64, 4, true>(A, Bg, Bu, Y, p, tgid);
+}
+kernel void gemm_bf16_gu_silu_dir_swiz_128x64(device bfloat* A [[buffer(0)]], device bfloat* Bg [[buffer(1)]],
+    device bfloat* Bu [[buffer(2)]], device bfloat* Y [[buffer(3)]],
+    constant Bf16NaxParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]]) {
+    gemm_bf16_gu_silu_dir_impl<128, 64, 4, true>(A, Bg, Bu, Y, p, tgid);
 }
 
 // Move 37 R3: Coalesced 256B-burst 4-SG BF16 NAX (direct tA + 8 KB smB, BN=32, BK=128 -> 2x occupancy + 4x fewer barriers!)
@@ -2888,23 +2956,24 @@ kernel void topk16_f32_stage2(
 // ============================================================================
 
 struct GdnParams {
-    uint32_t B;             // total tokens in this pass
-    uint32_t toks_per_slot; // B for single-slot, 1 for AR multi-slot, 8 for batched DFlash2 verify
-    uint32_t slot;          // used when single_slot (toks_per_slot == B)
-    uint32_t row_off;       // starting row offset (used by deferred prefix commit!)
-    uint32_t in_buf_mask;   // bitmask: bit `s` selects ping-pong buf 0/1 for slot `s` read
-    uint32_t out_buf_mask;  // bitmask: bit `s` selects ping-pong buf 0/1 for slot `s` write
-    uint32_t max_slots;     // MAX_SLOTS (8) — stride between buf 0 and buf 1
-    uint32_t conv_dim;      // 10240
-    uint32_t stride_all;    // 16480
-    uint32_t conv_stride;   // 3 * 10240
-    uint32_t ssm_stride;    // 48 * 128 * 128
-    float eps;              // 1e-6
-    uint32_t var_rows;       // 1 = variable-length multi-slot batched prefill
-    uint32_t gdn_flags;      // bit0=save_ver_conv_x, bit1=tree_mode
-    uint32_t alt_mask;       // bit blk=0..31: 1=alt branch (skip writing primary GDN state)
-    uint32_t stream_off[32]; // per-stream starting row offset
-    uint32_t stream_cnt[32]; // per-stream token count
+    uint64_t in_buf_mask;    // 64-bit bitmask: bit `s` selects ping-pong buf 0/1 for slot `s` read
+    uint64_t out_buf_mask;   // 64-bit bitmask: bit `s` selects ping-pong buf 0/1 for slot `s` write
+    uint64_t alt_mask;       // 64-bit bitmask: bit blk=0..63: 1=alt branch (skip writing primary GDN state)
+    uint32_t B;              // total tokens in this pass
+    uint32_t toks_per_slot;  // B for single-slot, 1 for AR multi-slot, 4/8 for batched DFlash2 verify
+    uint32_t slot;           // used when single_slot (toks_per_slot == B)
+    uint32_t row_off;        // starting row offset (used by deferred prefix commit!)
+    uint32_t max_slots;      // num_slots_ — stride between buf 0 and buf 1
+    uint32_t conv_dim;       // 10240
+    uint32_t stride_all;     // 16480
+    uint32_t conv_stride;    // 3 * 10240
+    uint32_t ssm_stride;     // 48 * 128 * 128
+    float eps;               // 1e-6
+    uint32_t var_rows;       // 1 = variable-length multi-slot batched prefill / ragged commit
+    uint32_t gdn_flags;      // bit0=save_ver_conv_x, bit1=tree_mode, bit2=use_stream_slot
+    uint32_t stream_off[64]; // per-stream starting row offset
+    uint32_t stream_cnt[64]; // per-stream token count
+    uint32_t stream_slot[64];// per-stream slot ID (when gdn_flags & 4)
 };
 
 // Grid = (80, B / toks_per_slot), TG = (128): 80*128 = 10240 channels!
@@ -2930,8 +2999,8 @@ kernel void gdn_conv_silu_qk_norm(
     uint r_start = p.var_rows ? p.stream_off[tgid.y] : (p.row_off + tgid.y * p.toks_per_slot);
     uint r_end   = p.var_rows ? (r_start + p.stream_cnt[tgid.y]) : (r_start + p.toks_per_slot);
     uint slot = (!p.var_rows && p.toks_per_slot == p.B) ? p.slot : (uint)slot_ids[r_start];
-    uint in_slot  = slot + (((p.in_buf_mask  >> slot) & 1u) ? p.max_slots : 0u);
-    uint out_slot = slot + (((p.out_buf_mask >> slot) & 1u) ? p.max_slots : 0u);
+    uint in_slot  = slot + (((p.in_buf_mask  >> slot) & 1ull) ? p.max_slots : 0u);
+    uint out_slot = slot + (((p.out_buf_mask >> slot) & 1ull) ? p.max_slots : 0u);
 
     float w0 = (float)conv_w[ch * 4u + 0u];
     float w1 = (float)conv_w[ch * 4u + 1u];
@@ -2969,7 +3038,7 @@ kernel void gdn_conv_silu_qk_norm(
             v_out[(uint64_t)r * 6144u + (tgid.x - 32u) * 128u + tid] = (bfloat)act;
         }
     }
-    if (((p.gdn_flags & 2u) == 0u) || (((p.alt_mask >> tgid.y) & 1u) == 0u)) {
+    if (((p.gdn_flags & 2u) == 0u) || (((p.alt_mask >> tgid.y) & 1ull) == 0ull)) {
         conv_out[obase + 0u * p.conv_dim + ch] = (bfloat)s0;
         conv_out[obase + 1u * p.conv_dim + ch] = (bfloat)s1;
         conv_out[obase + 2u * p.conv_dim + ch] = (bfloat)s2;
@@ -2997,7 +3066,7 @@ kernel void gdn_conv_silu_qk_norm_prefill(
     if (ch >= p.conv_dim || r_start >= p.B) return;
     uint r_end = min(r_start + 32u, p.B);
 
-    uint in_slot = p.slot + (((p.in_buf_mask >> p.slot) & 1u) ? p.max_slots : 0u);
+    uint in_slot = p.slot + (((p.in_buf_mask >> p.slot) & 1ull) ? p.max_slots : 0u);
     uint64_t ibase = (uint64_t)in_slot * p.conv_stride;
 
     float w0 = (float)conv_w[ch * 4u + 0u];
@@ -3093,9 +3162,9 @@ kernel void gdn_recurrence_f32(
     uint hk = hv / 3u; // Qwen3.5 repeat_interleave(48 / 16 = 3)
     uint r_start = p.var_rows ? p.stream_off[tgid.z] : (p.row_off + tgid.z * p.toks_per_slot);
     uint r_end   = p.var_rows ? (r_start + p.stream_cnt[tgid.z]) : (r_start + p.toks_per_slot);
-    uint slot = (!p.var_rows && p.toks_per_slot == p.B) ? p.slot : (uint)slot_ids[r_start];
-    uint in_slot  = slot + (((p.in_buf_mask  >> slot) & 1u) ? p.max_slots : 0u);
-    uint out_slot = slot + (((p.out_buf_mask >> slot) & 1u) ? p.max_slots : 0u);
+    uint slot = ((p.gdn_flags & 4u) != 0u) ? p.stream_slot[tgid.z] : ((!p.var_rows && p.toks_per_slot == p.B) ? p.slot : (uint)slot_ids[r_start]);
+    uint in_slot  = slot + (((p.in_buf_mask  >> slot) & 1ull) ? p.max_slots : 0u);
+    uint out_slot = slot + (((p.out_buf_mask >> slot) & 1ull) ? p.max_slots : 0u);
 
     uint64_t in_off4  = (((uint64_t)in_slot  * p.ssm_stride) + ((uint64_t)hv * 128u + dv) * 128u) >> 2;
     uint64_t out_off4 = (((uint64_t)out_slot * p.ssm_stride) + ((uint64_t)hv * 128u + dv) * 128u) >> 2;
@@ -3116,7 +3185,7 @@ kernel void gdn_recurrence_f32(
             y_out[(uint64_t)r * 6144u + hv * 128u + dv] = (bfloat)y;
         }
     }
-    if (((p.gdn_flags & 2u) == 0u) || (((p.alt_mask >> tgid.z) & 1u) == 0u)) {
+    if (((p.gdn_flags & 2u) == 0u) || (((p.alt_mask >> tgid.z) & 1ull) == 0ull)) {
         ((device float4*)ssm_out)[out_off4 + lane] = st;
     }
 }
@@ -3143,9 +3212,9 @@ kernel void gdn_recurrence_f32_4dv(
     uint hk = hv / 3u;
     uint r_start = p.var_rows ? p.stream_off[tgid.z] : (p.row_off + tgid.z * p.toks_per_slot);
     uint r_end   = p.var_rows ? (r_start + p.stream_cnt[tgid.z]) : (r_start + p.toks_per_slot);
-    uint slot = (!p.var_rows && p.toks_per_slot == p.B) ? p.slot : (uint)slot_ids[r_start];
-    uint in_slot  = slot + (((p.in_buf_mask  >> slot) & 1u) ? p.max_slots : 0u);
-    uint out_slot = slot + (((p.out_buf_mask >> slot) & 1u) ? p.max_slots : 0u);
+    uint slot = ((p.gdn_flags & 4u) != 0u) ? p.stream_slot[tgid.z] : ((!p.var_rows && p.toks_per_slot == p.B) ? p.slot : (uint)slot_ids[r_start]);
+    uint in_slot  = slot + (((p.in_buf_mask  >> slot) & 1ull) ? p.max_slots : 0u);
+    uint out_slot = slot + (((p.out_buf_mask >> slot) & 1ull) ? p.max_slots : 0u);
 
     uint64_t in_base4  = (((uint64_t)in_slot  * p.ssm_stride) + ((uint64_t)hv * 128u + dv0) * 128u) >> 2;
     uint64_t out_base4 = (((uint64_t)out_slot * p.ssm_stride) + ((uint64_t)hv * 128u + dv0) * 128u) >> 2;
@@ -3175,7 +3244,7 @@ kernel void gdn_recurrence_f32_4dv(
             *(device bfloat4*)(y_out + (uint64_t)r * 6144u + hv * 128u + dv0) = bfloat4(float4(y0, y1, y2, y3));
         }
     }
-    if (((p.gdn_flags & 2u) == 0u) || (((p.alt_mask >> tgid.z) & 1u) == 0u)) {
+    if (((p.gdn_flags & 2u) == 0u) || (((p.alt_mask >> tgid.z) & 1ull) == 0ull)) {
         ((device float4*)ssm_out)[out_base4 + 0u * 32u + lane] = st0;
         ((device float4*)ssm_out)[out_base4 + 1u * 32u + lane] = st1;
         ((device float4*)ssm_out)[out_base4 + 2u * 32u + lane] = st2;
@@ -3183,24 +3252,28 @@ kernel void gdn_recurrence_f32_4dv(
     }
 }
 
-// Replay-only conv state advance for exact speculative prefix commit (0.05 ms!)
-// Grid = (80), TG = (128)
+// Move 37 R10: Zero-Blit 3D Ragged Replay-Only Conv State Advance (commits ALL pending slots in ONE dispatch!)
+// Grid = (80, n_streams), TG = (128)
 kernel void gdn_conv_commit_prefix(
     device const bfloat* saved_x [[buffer(0)]], // [MAX_B, 10240] raw pre-conv qkv
     device bfloat* conv_state    [[buffer(1)]], // [2*MAX_SLOTS, 3, 10240]
-    constant GdnParams& p        [[buffer(2)]], // p.B = n_commit (1..7), p.row_off = stream*8
-    uint tgid                    [[threadgroup_position_in_grid]],
+    constant GdnParams& p        [[buffer(2)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]],
     uint tid                     [[thread_index_in_threadgroup]]
 ) {
-    uint ch = tgid * 128u + tid;
+    uint ch = tgid.x * 128u + tid;
     if (ch >= p.conv_dim) return;
-    uint out_slot = p.slot + (((p.out_buf_mask >> p.slot) & 1u) ? p.max_slots : 0u);
+    uint si = tgid.y;
+    uint slot    = ((p.gdn_flags & 4u) != 0u) ? p.stream_slot[si] : p.slot;
+    uint r_start = p.var_rows ? p.stream_off[si] : p.row_off;
+    uint r_cnt   = p.var_rows ? p.stream_cnt[si] : p.B;
+    uint out_slot = slot + (((p.out_buf_mask >> slot) & 1ull) ? p.max_slots : 0u);
     uint64_t sbase = (uint64_t)out_slot * p.conv_stride;
     bfloat s0 = conv_state[sbase + 0u * p.conv_dim + ch];
     bfloat s1 = conv_state[sbase + 1u * p.conv_dim + ch];
     bfloat s2 = conv_state[sbase + 2u * p.conv_dim + ch];
-    for (uint r = 0u; r < p.B; ++r) {
-        s0 = s1; s1 = s2; s2 = saved_x[(uint64_t)(p.row_off + r) * p.conv_dim + ch];
+    for (uint r = 0u; r < r_cnt; ++r) {
+        s0 = s1; s1 = s2; s2 = saved_x[(uint64_t)(r_start + r) * p.conv_dim + ch];
     }
     conv_state[sbase + 0u * p.conv_dim + ch] = s0;
     conv_state[sbase + 1u * p.conv_dim + ch] = s1;
@@ -3254,10 +3327,10 @@ kernel void gdn_norm_gate(
 // ============================================================================
 
 struct FaPrepParams {
-    uint32_t B, q_heads, kv_heads, head_dim, qkv_dim, max_ctx, q_head_major;
-    uint32_t slot_stride; // 4 * max_ctx * 256
+    uint64_t alt_mask;    // bit blk=0..63: 0=primary branch -> k_cache[slot], 1=alt branch -> tree_k[blk]
+    uint32_t B, q_heads, kv_heads, head_dim, qkv_dim, max_ctx, q_head_major, slot_stride;
     float rope_theta, eps;
-    uint32_t alt_mask;    // bit blk=0..3: 0=primary branch -> k_cache[slot], 1=alt branch -> tree_k[blk]
+    uint32_t slot_kv_base[64]; // Elastic contiguous global KV pool token base offset per slot
 };
 
 // Grid = (28, B), TG = (256)
@@ -3316,7 +3389,7 @@ kernel void fa_qkv_norm_rope_kv_write(
         uint slot = (uint)slot_ids[b];
         device const bfloat* kp = qkv + (uint64_t)b * p.qkv_dim + 12288u + kvh * 256u;
         device const bfloat* vp = qkv + (uint64_t)b * p.qkv_dim + 13312u + kvh * 256u;
-        uint64_t kv_off = (uint64_t)slot * p.slot_stride + ((uint64_t)kvh * p.max_ctx + pos) * 256u;
+        uint64_t kv_off = ((uint64_t)kvh * p.max_ctx + (uint64_t)(p.slot_kv_base[slot] + pos)) * 256u;
         v_cache[kv_off + tid] = vp[tid];
         float kv = (float)kp[tid];
         float ss = block_sum<256>(kv * kv, sbuf, lane, sg);
@@ -3337,9 +3410,10 @@ kernel void fa_qkv_norm_rope_kv_write(
 }
 
 struct FaAttnParams {
-    uint32_t B, start_pos, slot, q_heads, kv_heads, max_ctx, slot_stride;
-    float scale; // 1 / sqrt(256) = 0.0625
-    uint32_t alt_mask;
+    uint64_t alt_mask;
+    uint32_t B, start_pos, slot, q_heads, kv_heads, max_ctx, slot_stride, _pad;
+    float scale, _pad2; // 1 / sqrt(256) = 0.0625
+    uint32_t slot_kv_base[64];
 };
 
 // High-occupancy Decode / Verify SDPA + fused * sigmoid(gate): 8 SGs (256t), 8 dims/lane!
@@ -3367,8 +3441,8 @@ kernel void fa_gqa_decode_sdpa_gate(
     float4 q0 = float4(qp[lane * 2u + 0u]) * p.scale;
     float4 q1 = float4(qp[lane * 2u + 1u]) * p.scale;
 
-    device const bfloat* kb = k_cache + (uint64_t)slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 256u;
-    device const bfloat* vb = v_cache + (uint64_t)slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 256u;
+    device const bfloat* kb = k_cache + ((uint64_t)kvh * p.max_ctx + (uint64_t)p.slot_kv_base[slot]) * 256u;
+    device const bfloat* vb = v_cache + ((uint64_t)kvh * p.max_ctx + (uint64_t)p.slot_kv_base[slot]) * 256u;
 
     float m = -INFINITY, l = 0.0f;
     float4 o0 = float4(0.0f), o1 = float4(0.0f);
@@ -3478,9 +3552,9 @@ kernel void fa_qkv_norm_rope_kv_write_tree(
             float x0 = nbuf[fi], x1 = nbuf[fi + 32u];
             ov = (tid < 32u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
         }
-        if (((p.alt_mask >> br) & 1u) == 0u) {
+        if (((p.alt_mask >> br) & 1ull) == 0ull) {
             uint slot = (uint)slot_ids[b];
-            uint64_t kv_off = (uint64_t)slot * p.slot_stride + ((uint64_t)kvh * p.max_ctx + pos) * 256u;
+            uint64_t kv_off = ((uint64_t)kvh * p.max_ctx + (uint64_t)(p.slot_kv_base[slot] + pos)) * 256u;
             v_cache[kv_off + tid] = vp[tid];
             k_cache[kv_off + tid] = (bfloat)ov;
         } else {
@@ -3513,43 +3587,30 @@ kernel void fa_gqa_decode_sdpa_gate_tree(
     uint kvh = h / (p.q_heads / p.kv_heads);
     uint slot = (uint)slot_ids[b];
     uint br = b >> 3;
-    uint k_in_br = b & 7u;
     uint blk_start = pos_ids[br * 8u];
-    bool is_alt = ((p.alt_mask >> br) & 1u) != 0u;
-    uint kv_end = blk_start;
+    bool is_alt = ((p.alt_mask >> br) & 1ull) != 0ull;
+    uint kv_end = pos_ids[b] + 1u;
 
     device const bfloat4* qp = (device const bfloat4*)(q_in + ((uint64_t)b * p.q_heads + h) * 256u);
     float4 q0 = float4(qp[lane * 2u + 0u]) * p.scale;
     float4 q1 = float4(qp[lane * 2u + 1u]) * p.scale;
 
-    device const bfloat* kb = k_cache + (uint64_t)slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 256u;
-    device const bfloat* vb = v_cache + (uint64_t)slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 256u;
+    device const bfloat* kb = k_cache + ((uint64_t)kvh * p.max_ctx + (uint64_t)p.slot_kv_base[slot]) * 256u;
+    device const bfloat* vb = v_cache + ((uint64_t)kvh * p.max_ctx + (uint64_t)p.slot_kv_base[slot]) * 256u;
+    device const bfloat* tkb = tree_k + ((uint64_t)br * p.kv_heads + kvh) * 8u * 256u;
+    device const bfloat* tvb = tree_v + ((uint64_t)br * p.kv_heads + kvh) * 8u * 256u;
 
+    // Move 37 R10: 0-ULP Inline Leaf SDPA — exact same 8-SG pos%8 split as AR & non-tree verify!
     float m = -INFINITY, l = 0.0f;
     float4 o0 = float4(0.0f), o1 = float4(0.0f);
     for (uint pos = sg; pos < kv_end; pos += 8u) {
-        device const bfloat4* kp = (device const bfloat4*)(kb + (uint64_t)pos * 256u);
-        float score = simd_sum(dot(q0, float4(kp[lane * 2u + 0u])) + dot(q1, float4(kp[lane * 2u + 1u])));
-        float mn = max(m, score);
-        float alpha = (m == -INFINITY) ? 0.0f : metal::fast::exp2((m - mn) * 1.4426950408889634f);
-        float beta = metal::fast::exp2((score - mn) * 1.4426950408889634f);
-        l = l * alpha + beta; m = mn;
-        device const bfloat4* vp = (device const bfloat4*)(vb + (uint64_t)pos * 256u);
-        o0 = o0 * alpha + float4(vp[lane * 2u + 0u]) * beta;
-        o1 = o1 * alpha + float4(vp[lane * 2u + 1u]) * beta;
-    }
-    if (sg <= k_in_br) {
-        device const bfloat4* kp;
-        device const bfloat4* vp;
-        if (!is_alt) {
-            uint pos = blk_start + sg;
-            kp = (device const bfloat4*)(kb + (uint64_t)pos * 256u);
-            vp = (device const bfloat4*)(vb + (uint64_t)pos * 256u);
-        } else {
-            uint64_t toff = (((uint64_t)br * p.kv_heads + kvh) * 8u + sg) * 256u;
-            kp = (device const bfloat4*)(tree_k + toff);
-            vp = (device const bfloat4*)(tree_v + toff);
-        }
+        bool from_tree = is_alt && (pos >= blk_start);
+        device const bfloat4* kp = from_tree
+            ? (device const bfloat4*)(tkb + (uint64_t)(pos - blk_start) * 256u)
+            : (device const bfloat4*)(kb + (uint64_t)pos * 256u);
+        device const bfloat4* vp = from_tree
+            ? (device const bfloat4*)(tvb + (uint64_t)(pos - blk_start) * 256u)
+            : (device const bfloat4*)(vb + (uint64_t)pos * 256u);
         float score = simd_sum(dot(q0, float4(kp[lane * 2u + 0u])) + dot(q1, float4(kp[lane * 2u + 1u])));
         float mn = max(m, score);
         float alpha = (m == -INFINITY) ? 0.0f : metal::fast::exp2((m - mn) * 1.4426950408889634f);
@@ -3760,7 +3821,7 @@ kernel void fa_gqa_prefill_nax_bk128_8sg(
         for (uint16_t i = 0; i < cS.get_capacity(); ++i) {
             if (cS.is_valid_element(i)) {
                 auto idx = cS.get_multidimensional_index(i);
-                smS[(uint)idx[1]][(uint)idx[0]] = cS[i] * sc_log2;
+                smS[(uint)idx[1]][(uint)idx[0]] = (half)(cS[i] * sc_log2);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3791,6 +3852,140 @@ kernel void fa_gqa_prefill_nax_bk128_8sg(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (k0 > 0u) {
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < cO0.get_capacity(); ++i) {
+                if (cO0.is_valid_element(i)) {
+                    auto idx = cO0.get_multidimensional_index(i);
+                    float a = sm_alpha[(uint)idx[1]];
+                    if (a != 1.0f) { cO0[i] *= a; cO1[i] *= a; }
+                }
+            }
+        }
+        auto mV0 = tV.slice(0,   (int32_t)k0);
+        auto mV1 = tV.slice(128, (int32_t)k0);
+        opPV.run(tP, mV0, cO0);
+        opPV.run(tP, mV1, cO1);
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cO0.get_capacity(); ++i) {
+        if (cO0.is_valid_element(i)) {
+            auto idx = cO0.get_multidimensional_index(i);
+            uint col = (uint)idx[0], rr = (uint)idx[1];
+            if (rr < q_cnt && col < 128u) {
+                float inv_l = (sm_l[rr] > 0.0f) ? (1.0f / sm_l[rr]) : 0.0f;
+                uint64_t off0 = ((uint64_t)(qb0 + rr) * p.q_heads + h) * 256u + col;
+                uint64_t off1 = off0 + 128u;
+                out[off0] = (bfloat)(cO0[i] * inv_l * sigmoid_f32((float)gate_in[off0]));
+                out[off1] = (bfloat)(cO1[i] * inv_l * sigmoid_f32((float)gate_in[off1]));
+            }
+        }
+    }
+}
+
+// Move 37 R10: Reverse-Causal + Unmasked-Prefix Fast-Path + sm_any Skip-Rescale 8-SG BK=128 FlashPrefill NAX
+// Grid = (24, ceil(B / 32)), TG = (256)
+[[max_total_threads_per_threadgroup(256)]]
+kernel void fa_gqa_prefill_nax_bk128_8sg_r10(
+    device bfloat* q_hm            [[buffer(0)]],
+    device const bfloat* gate_in   [[buffer(1)]],
+    device bfloat* k_cache         [[buffer(2)]],
+    device bfloat* v_cache         [[buffer(3)]],
+    device bfloat* out             [[buffer(4)]],
+    constant FaAttnParams& p       [[buffer(5)]],
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_index_in_threadgroup]],
+    uint sg                        [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]]
+) {
+    uint h = tgid.x;
+    uint qb0 = tgid.y * 32u;
+    if (h >= p.q_heads || qb0 >= p.B) return;
+    uint q_cnt = min(32u, p.B - qb0);
+    uint kvh = h / (p.q_heads / p.kv_heads);
+
+    threadgroup half   smS[32][132]; // 8.25 KB bank-free padded
+    threadgroup bfloat smP[32][136]; // 8.50 KB BF16 bank-free padded -> 16.75 KB total!
+    threadgroup float  sm_m[32], sm_l[32], sm_alpha[32];
+    threadgroup uint   sm_any;
+    if (tid < 32u) { sm_m[tid] = -INFINITY; sm_l[tid] = 0.0f; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint kv_end = p.start_pos + qb0 + q_cnt;
+    device bfloat* q_base = q_hm + (uint64_t)h * p.B * 256u;
+    device bfloat* k_base = k_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 256u;
+    device bfloat* v_base = v_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 256u;
+
+    auto tQ = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(q_base, dextents<int32_t, 2>(256, (int32_t)p.B));
+    auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_base, dextents<int32_t, 2>(256, (int32_t)kv_end));
+    auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_base, dextents<int32_t, 2>(256, (int32_t)kv_end));
+    auto tP = tensor<threadgroup bfloat, extents<int32_t, 136, 32>, tensor_inline>(&smP[0][0], extents<int32_t, 136, 32>()).slice<128, 32>(0, 0);
+
+    constexpr auto descQK = matmul2d_descriptor(32, 128, 256, false, true, false);
+    matmul2d<descQK, execution_simdgroups<8>> opQK;
+    constexpr auto descPV = matmul2d_descriptor(32, 128, 128, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descPV, execution_simdgroups<8>> opPV;
+
+    auto mQ = tQ.slice(0, (int32_t)qb0);
+    auto cO0 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(0, 0)), float>();
+    auto cO1 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(128, 0)), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cO0.get_capacity(); ++i) if (cO0.is_valid_element(i)) { cO0[i] = 0.0f; cO1[i] = 0.0f; }
+
+    const float sc_log2 = p.scale * 1.4426950408889634f;
+    for (uint k0 = 0u; k0 < kv_end; k0 += 128u) {
+        uint k_cnt = min(128u, kv_end - k0);
+        bool full_unmasked = (k0 + 128u <= p.start_pos + qb0) && (q_cnt == 32u);
+        auto mK = tK.slice(0, (int32_t)k0);
+        auto cS = opQK.get_destination_cooperative_tensor<decltype(mQ), decltype(mK), float>();
+        opQK.run(mQ, mK, cS);
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cS.get_capacity(); ++i) {
+            if (cS.is_valid_element(i)) {
+                auto idx = cS.get_multidimensional_index(i);
+                smS[(uint)idx[1]][(uint)idx[0]] = (half)(cS[i] * sc_log2);
+            }
+        }
+        if (tid == 0u) sm_any = 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        bool need_rescale = false;
+        for (uint rr = sg; rr < 32u; rr += 8u) {
+            uint c0 = lane, c1 = lane + 32u, c2 = lane + 64u, c3 = lane + 96u;
+            float s0, s1, s2, s3;
+            bool v0, v1, v2, v3;
+            if (full_unmasked) {
+                v0 = v1 = v2 = v3 = true;
+                s0 = (float)smS[rr][c0]; s1 = (float)smS[rr][c1];
+                s2 = (float)smS[rr][c2]; s3 = (float)smS[rr][c3];
+            } else {
+                uint qpos = p.start_pos + qb0 + rr;
+                v0 = (rr < q_cnt) && (c0 < k_cnt) && (k0 + c0 <= qpos);
+                v1 = (rr < q_cnt) && (c1 < k_cnt) && (k0 + c1 <= qpos);
+                v2 = (rr < q_cnt) && (c2 < k_cnt) && (k0 + c2 <= qpos);
+                v3 = (rr < q_cnt) && (c3 < k_cnt) && (k0 + c3 <= qpos);
+                s0 = v0 ? (float)smS[rr][c0] : -INFINITY;
+                s1 = v1 ? (float)smS[rr][c1] : -INFINITY;
+                s2 = v2 ? (float)smS[rr][c2] : -INFINITY;
+                s3 = v3 ? (float)smS[rr][c3] : -INFINITY;
+            }
+            float rm = simd_max(max(max(s0, s1), max(s2, s3)));
+            float mo = sm_m[rr], mn = max(mo, rm);
+            float alpha = (mo == -INFINITY) ? 0.0f : ((mo == mn) ? 1.0f : metal::fast::exp2(mo - mn));
+            if (alpha != 1.0f && k0 > 0u) need_rescale = true;
+            float p0 = v0 ? metal::fast::exp2(s0 - mn) : 0.0f;
+            float p1 = v1 ? metal::fast::exp2(s1 - mn) : 0.0f;
+            float p2 = v2 ? metal::fast::exp2(s2 - mn) : 0.0f;
+            float p3 = v3 ? metal::fast::exp2(s3 - mn) : 0.0f;
+            float ps = simd_sum((p0 + p1) + (p2 + p3));
+            smP[rr][c0] = (bfloat)p0; smP[rr][c1] = (bfloat)p1;
+            smP[rr][c2] = (bfloat)p2; smP[rr][c3] = (bfloat)p3;
+            if (lane == 0u) { sm_alpha[rr] = alpha; sm_l[rr] = sm_l[rr] * alpha + ps; sm_m[rr] = mn; }
+        }
+        if (lane == 0u && need_rescale) sm_any = 1u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sm_any != 0u) {
             #pragma clang loop unroll(full)
             for (uint16_t i = 0; i < cO0.get_capacity(); ++i) {
                 if (cO0.is_valid_element(i)) {
@@ -4542,21 +4737,23 @@ kernel void dflash2_v_write_ring_scatter(
         v_in[((uint64_t)b * p.n_heads + h) * 128u + tid];
 }
 
-// Gather non-anchor prediction rows [blk*8 + 1 .. blk*8 + 7] -> [blk*7 + 0 .. blk*7 + 6]
-// Grid = (B_streams * 7), TG = (256)
-struct GatherPredParams { uint32_t B_streams, H; };
+// Gather non-anchor prediction rows [blk*BS + 1 .. blk*BS + K] -> [blk*K + 0 .. blk*K + K - 1]
+// Grid = (B_streams * K), TG = (256)
+struct GatherPredParams { uint32_t B_streams, H, K, BS; };
 kernel void dflash2_gather_pred_rows(
-    device const bfloat* src       [[buffer(0)]], // [B_streams * 8, H]
-    device bfloat* dst             [[buffer(1)]], // [B_streams * 7, H]
+    device const bfloat* src       [[buffer(0)]], // [B_streams * BS, H]
+    device bfloat* dst             [[buffer(1)]], // [B_streams * K, H]
     constant GatherPredParams& p   [[buffer(2)]],
     uint tgid                      [[threadgroup_position_in_grid]],
     uint tid                       [[thread_index_in_threadgroup]]
 ) {
-    uint total = p.B_streams * 7u;
+    uint K  = p.K  ? p.K  : 7u;
+    uint BS = p.BS ? p.BS : 8u;
+    uint total = p.B_streams * K;
     if (tgid >= total) return;
-    uint blk = tgid / 7u;
-    uint k   = tgid % 7u;
-    uint src_row = blk * 8u + 1u + k;
+    uint blk = tgid / K;
+    uint k   = tgid - blk * K;
+    uint src_row = blk * BS + 1u + k;
     uint H4 = p.H >> 2;
     device const bfloat4* sp = (device const bfloat4*)(src + (uint64_t)src_row * p.H);
     device bfloat4* dp       = (device bfloat4*)(dst + (uint64_t)tgid * p.H);
@@ -4570,7 +4767,8 @@ kernel void dflash2_gather_pred_rows(
 // ============================================================================
 
 struct GdnWyParams {
-    uint32_t B, num_chunks, slot, in_buf_mask, out_buf_mask, max_slots, ssm_stride;
+    uint64_t in_buf_mask, out_buf_mask;
+    uint32_t B, num_chunks, slot, max_slots, ssm_stride, _pad;
 };
 
 // Move 37 R9: <=15.1 KiB 2-TG/core Bank-Free LDS=136 Direct-tQ GDN WY Stage 1 & 11.0 KiB Stage 2 (48 V-heads, GQA=3!)
@@ -4755,8 +4953,8 @@ kernel void gdn_wy_stage2_c32(
     uint hv = tgid.x;
     uint dv0 = tgid.y * 32u;
     if (hv >= 48u || dv0 >= 128u) return;
-    uint in_slot  = p.slot + (((p.in_buf_mask  >> p.slot) & 1u) ? p.max_slots : 0u);
-    uint out_slot = p.slot + (((p.out_buf_mask >> p.slot) & 1u) ? p.max_slots : 0u);
+    uint in_slot  = p.slot + (((p.in_buf_mask  >> p.slot) & 1ull) ? p.max_slots : 0u);
+    uint out_slot = p.slot + (((p.out_buf_mask >> p.slot) & 1ull) ? p.max_slots : 0u);
     device const float* sin_sub  = ssm_in  + (uint64_t)in_slot  * p.ssm_stride + ((uint64_t)hv * 128u + dv0) * 128u;
     device float*       sout_sub = ssm_out + (uint64_t)out_slot * p.ssm_stride + ((uint64_t)hv * 128u + dv0) * 128u;
 

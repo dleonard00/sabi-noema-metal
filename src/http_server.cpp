@@ -382,6 +382,14 @@ public:
     std::vector<uint32_t> free_slots;
     std::thread worker_thread;
 
+    // Move 37 R10: 64-Block Elastic Contiguous Global KV Pool Allocator (64 x 4K = 262,144 tokens, span=1..8)
+    uint64_t kv_blk_mask_ = 0ull;
+    uint64_t kv_blk_gen_[64] = {};
+    uint64_t kv_gen_clock_ = 0ull;
+    int      slot_kv_blk_[SabiEngine::MAX_SLOTS];
+    uint32_t slot_kv_span_[SabiEngine::MAX_SLOTS] = {};
+    uint64_t slot_kv_gen_[SabiEngine::MAX_SLOTS] = {};
+
     std::atomic<uint32_t> inflight_tok{0};
     std::atomic<uint32_t> open_conns{0};
     std::atomic<uint64_t> st_cycles{0}, st_proposed{0}, st_accepted{0}, st_emitted{0};
@@ -390,8 +398,81 @@ public:
         eng = e;
         max_slots = std::min(slots, (uint32_t)SabiEngine::MAX_SLOTS);
         free_slots.clear();
+        kv_blk_mask_ = 0ull;
+        kv_gen_clock_ = 0ull;
+        for (uint32_t i = 0; i < 64u; ++i) kv_blk_gen_[i] = 0ull;
+        for (uint32_t i = 0; i < SabiEngine::MAX_SLOTS; ++i) {
+            slot_kv_blk_[i] = -1;
+            slot_kv_span_[i] = 0u;
+            slot_kv_gen_[i] = 0ull;
+        }
         for (uint32_t i = 0; i < max_slots; ++i) free_slots.push_back(i);
         worker_thread = std::thread([this]() { run(); });
+    }
+
+    static inline uint64_t span_bitmask(uint32_t base, uint32_t span) {
+        return (span >= 64u) ? ~0ull : (((1ull << span) - 1ull) << base);
+    }
+
+    uint32_t desired_kv_span(uint32_t plen, int max_toks) const {
+        uint32_t cap = eng->max_ctx();
+        uint32_t mt = (max_toks > 0) ? (uint32_t)std::min(max_toks, 4096) : 512u;
+        uint32_t need = std::min(cap, plen + mt + 32u);
+        uint32_t span = (need + SabiEngine::KV_BLOCK_TOK - 1u) / SabiEngine::KV_BLOCK_TOK;
+        return std::clamp(span, 1u, 8u);
+    }
+
+    int find_free_kv_run(uint32_t span) const {
+        for (uint32_t b = 0; b + span <= SabiEngine::NUM_KV_BLOCKS; ++b) {
+            if ((kv_blk_mask_ & span_bitmask(b, span)) == 0ull) return (int)b;
+        }
+        return -1;
+    }
+
+    bool alloc_kv_for_slot(uint32_t sid, uint32_t plen, int max_toks) {
+        uint32_t min_span = std::clamp((plen + 64u + SabiEngine::KV_BLOCK_TOK - 1u) / SabiEngine::KV_BLOCK_TOK, 1u, 8u);
+        uint32_t span = desired_kv_span(plen, max_toks);
+        // Fast-path: preserve live-slot FA KV if its previous span is still free & untouched!
+        if (slot_kv_blk_[sid] >= 0 && slot_kv_span_[sid] >= span && slot_kv_gen_[sid] > 0ull) {
+            uint32_t prev_b = (uint32_t)slot_kv_blk_[sid];
+            uint64_t m = span_bitmask(prev_b, span);
+            if ((kv_blk_mask_ & m) == 0ull) {
+                bool untouched = true;
+                for (uint32_t k = 0; k < span; ++k) {
+                    if (kv_blk_gen_[prev_b + k] != slot_kv_gen_[sid]) { untouched = false; break; }
+                }
+                if (untouched) {
+                    kv_blk_mask_ |= m;
+                    slot_kv_span_[sid] = span;
+                    eng->set_slot_kv((int)sid, prev_b * SabiEngine::KV_BLOCK_TOK, span * SabiEngine::KV_BLOCK_TOK, false);
+                    return true;
+                }
+            }
+        }
+        // Try desired span, gracefully tightening down to min_span under heavy c64 burst pressure
+        int base = -1;
+        uint32_t chosen_span = span;
+        while (chosen_span >= min_span) {
+            base = find_free_kv_run(chosen_span);
+            if (base >= 0) break;
+            if (chosen_span == min_span) break;
+            --chosen_span;
+        }
+        if (base < 0) return false;
+        kv_blk_mask_ |= span_bitmask((uint32_t)base, chosen_span);
+        uint64_t g = ++kv_gen_clock_;
+        for (uint32_t k = 0; k < chosen_span; ++k) kv_blk_gen_[(uint32_t)base + k] = g;
+        slot_kv_blk_[sid] = base;
+        slot_kv_span_[sid] = chosen_span;
+        slot_kv_gen_[sid] = g;
+        eng->set_slot_kv((int)sid, (uint32_t)base * SabiEngine::KV_BLOCK_TOK, chosen_span * SabiEngine::KV_BLOCK_TOK, true);
+        return true;
+    }
+
+    void free_kv_for_slot(uint32_t sid) {
+        if (slot_kv_blk_[sid] >= 0 && slot_kv_span_[sid] > 0u) {
+            kv_blk_mask_ &= ~span_bitmask((uint32_t)slot_kv_blk_[sid], slot_kv_span_[sid]);
+        }
     }
 
     void shutdown() {
@@ -465,6 +546,7 @@ public:
 
     void release_slot_id(uint32_t sid) {
         rt[sid].active = false;
+        free_kv_for_slot(sid);
         active.erase(sid);
         free_slots.push_back(sid);
     }
@@ -521,7 +603,8 @@ public:
             }
             if (to_admit.empty()) break;
 
-            std::vector<std::shared_ptr<GenRequest>> bat_reqs;
+            std::vector<std::vector<std::shared_ptr<GenRequest>>> bat_waves;
+            std::vector<std::shared_ptr<GenRequest>> cur_wave;
             std::vector<std::shared_ptr<GenRequest>> single_reqs;
             uint32_t bat_toks = 0u;
             for (auto& req : to_admit) {
@@ -533,34 +616,48 @@ public:
                     req->push_event(done);
                     continue;
                 }
-                if (plen <= 256u && bat_toks + plen <= eng->prefill_chunk() && !eng->has_prefix_hit(req->prompt_ids)) {
-                    bat_reqs.push_back(std::move(req));
+                if (plen <= 256u && !eng->has_prefix_hit(req->prompt_ids)) {
+                    if (bat_toks + plen > eng->prefill_chunk() && !cur_wave.empty()) {
+                        bat_waves.push_back(std::move(cur_wave));
+                        cur_wave.clear();
+                        bat_toks = 0u;
+                    }
+                    cur_wave.push_back(std::move(req));
                     bat_toks += plen;
                 } else {
                     single_reqs.push_back(std::move(req));
                 }
             }
-            if (bat_reqs.size() == 1u) {
-                single_reqs.insert(single_reqs.begin(), std::move(bat_reqs[0]));
-                bat_reqs.clear();
-            }
+            if (!cur_wave.empty()) bat_waves.push_back(std::move(cur_wave));
+            std::vector<std::shared_ptr<GenRequest>> deferred_reqs;
 
-            if (bat_reqs.size() >= 2u) {
-                uint32_t n_bat = (uint32_t)bat_reqs.size();
+            for (auto& bat_reqs : bat_waves) {
+                if (bat_reqs.size() == 1u) {
+                    single_reqs.push_back(std::move(bat_reqs[0]));
+                    continue;
+                }
+                uint32_t n_bat = 0u;
                 int32_t  sids[SabiEngine::MAX_SLOTS];
                 float    temps[SabiEngine::MAX_SLOTS];
                 int32_t  top_ks[SabiEngine::MAX_SLOTS];
                 float    top_ps[SabiEngine::MAX_SLOTS];
                 uint64_t rngs[SabiEngine::MAX_SLOTS];
                 int32_t  first_toks[SabiEngine::MAX_SLOTS];
-                std::vector<const std::vector<int32_t>*> prompts(n_bat);
-                std::vector<ActiveSlot> sls(n_bat);
+                std::vector<const std::vector<int32_t>*> prompts;
+                std::vector<ActiveSlot> sls;
+                prompts.reserve(bat_reqs.size());
+                sls.reserve(bat_reqs.size());
 
-                for (uint32_t i = 0; i < n_bat; ++i) {
-                    uint32_t sid = free_slots.front();
-                    free_slots.erase(free_slots.begin());
+                for (size_t i = 0; i < bat_reqs.size(); ++i) {
                     auto& req = bat_reqs[i];
                     uint32_t plen = (uint32_t)req->prompt_ids.size();
+                    if (free_slots.empty()) { deferred_reqs.push_back(std::move(req)); continue; }
+                    uint32_t sid = free_slots.front();
+                    if (!alloc_kv_for_slot(sid, plen, req->max_tokens)) {
+                        deferred_reqs.push_back(std::move(req));
+                        continue;
+                    }
+                    free_slots.erase(free_slots.begin());
                     auto& r = rt[sid];
                     r.active = true;
                     r.temp = req->temperature;
@@ -568,19 +665,22 @@ public:
                     r.top_p = req->top_p;
                     r.rng = req->seed ? req->seed : (0x9E3779B97F4A7C15ull ^ (uint64_t)plen);
 
-                    ActiveSlot& sl = sls[i];
+                    ActiveSlot sl;
                     sl.slot_id = sid;
                     sl.req = req;
                     sl.prompt_tokens = plen;
                     sl.cached_tokens = 0;
 
-                    sids[i] = (int32_t)sid;
-                    prompts[i] = &req->prompt_ids;
-                    temps[i] = r.temp;
-                    top_ks[i] = r.top_k;
-                    top_ps[i] = r.top_p;
-                    rngs[i] = r.rng;
+                    sids[n_bat] = (int32_t)sid;
+                    prompts.push_back(&req->prompt_ids);
+                    temps[n_bat] = r.temp;
+                    top_ks[n_bat] = r.top_k;
+                    top_ps[n_bat] = r.top_p;
+                    rngs[n_bat] = r.rng;
+                    sls.push_back(std::move(sl));
+                    ++n_bat;
                 }
+                if (n_bat == 0u) continue;
 
                 eng->prefill_batch_cold(sids, prompts, eng->dflash_enabled(), temps, top_ks, top_ps, rngs, first_toks);
 
@@ -594,6 +694,7 @@ public:
                     if (sl.prompt_tokens >= 128u) snap_sids.push_back(sid);
                     if (done_now) {
                         rt[sid].active = false;
+                        free_kv_for_slot(sid);
                         free_slots.push_back(sid);
                     } else {
                         active[sid] = std::move(sl);
@@ -604,11 +705,16 @@ public:
             }
 
             for (auto& req : single_reqs) {
+                if (free_slots.empty()) { deferred_reqs.push_back(std::move(req)); continue; }
                 uint32_t sid = eng->pick_best_slot(free_slots, req->prompt_ids);
+                uint32_t plen = (uint32_t)req->prompt_ids.size();
+                if (!alloc_kv_for_slot(sid, plen, req->max_tokens)) {
+                    deferred_reqs.push_back(std::move(req));
+                    continue;
+                }
                 auto fit = std::find(free_slots.begin(), free_slots.end(), sid);
                 if (fit != free_slots.end()) free_slots.erase(fit);
                 else { sid = free_slots.front(); free_slots.erase(free_slots.begin()); }
-                uint32_t plen = (uint32_t)req->prompt_ids.size();
                 auto& r = rt[sid];
                 r.active = true;
                 r.temp = req->temperature;
@@ -637,10 +743,18 @@ public:
                 sync_stats();
                 if (done_now) {
                     r.active = false;
+                    free_kv_for_slot(sid);
                     free_slots.push_back(sid);
                 } else {
                     active[sid] = std::move(sl);
                 }
+            }
+            if (!deferred_reqs.empty()) {
+                std::lock_guard<std::mutex> lk(pend_mu);
+                for (auto it = deferred_reqs.rbegin(); it != deferred_reqs.rend(); ++it) {
+                    pending.push_front(std::move(*it));
+                }
+                break; // wait for active slots to free KV blocks
             }
         }
     }
@@ -679,7 +793,8 @@ public:
                 ActiveSlot& sl = it->second;
                 auto& r = rt[sid];
                 int rem = sl.req->max_tokens - (int)sl.gen_tokens;
-                uint32_t room = (eng->seq_len((int)sid) + 1u < eng->max_ctx()) ? (eng->max_ctx() - eng->seq_len((int)sid) - 1u) : 0u;
+                uint32_t scap = eng->slot_max_ctx((int)sid);
+                uint32_t room = (eng->seq_len((int)sid) + 1u < scap) ? (scap - eng->seq_len((int)sid) - 1u) : 0u;
                 cnt_c1 = 0;
                 int rc = 0;
                 if (rem <= 0 || room == 0u) {
@@ -725,8 +840,9 @@ public:
                 for (int32_t i = 0; i < n_act; ++i) {
                     int s = sids[i];
                     uint32_t slen = eng->seq_len(s);
-                    if (slen + 1u >= eng->max_ctx()) { room_ok = false; break; }
-                    if (slen + 10u >= eng->max_ctx()) all_df_room = false;
+                    uint32_t scap = eng->slot_max_ctx(s);
+                    if (slen + 1u >= scap) { room_ok = false; break; }
+                    if (slen + 10u >= scap) all_df_room = false;
                     anchors[i] = rt[s].cur_tok;
                     temps[i]   = rt[s].temp;
                     top_ks[i]  = rt[s].top_k;

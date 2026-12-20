@@ -46,7 +46,7 @@ Environment variables:
   HOST / SABI_HOST              Bind host (default: 0.0.0.0)
   PORT / SABI_PORT              Bind port (default: 8110)
   MAX_CTX / SABI_MAX_CTX        Max context per slot (default: 32768)
-  SABI_SLOTS                    Concurrent request slots 1..32 (default: 32; auto-capped to 92% Metal WS)
+  SABI_SLOTS                    Concurrent request slots 1..64 (default: 64; auto-capped to 92% Metal WS)
   SABI_FA_PF_MODE               FA prefill kernel 0=nax_gate (default), 1=gqa30_bk64_2b
   SABI_MAX_TREE_BR              Max speculative tree branches 1..4 (default: 4)
   SABI_DFLASH_TAU               DFlash2 early-exit threshold (default: 0.0)
