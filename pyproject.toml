@@ -3,6 +3,8 @@ name = "sabi-noema-metal"
 version = "0.1.0"
 description = "Bare-metal C++20 / Metal 4.1 + NAX inference engine for sabicap/sabi-noema-1.5 (BF16 LoopRes R=2 + Q4_0 DFlash2) on Apple Silicon"
 requires-python = ">=3.11"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.32.0",
