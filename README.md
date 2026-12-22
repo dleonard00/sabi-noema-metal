@@ -1,5 +1,7 @@
 # sabi-noema-metal
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 A custom C++20 and Apple Metal 4.1 inference engine and OpenAI/Anthropic-compatible HTTP server for **[`sabicap/sabi-noema-1.5`](https://huggingface.co/sabicap/sabi-noema-1.5)**, built and optimized specifically for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**.
 
 Because `sabi-noema-1.5` uses a recurrent **LoopRes** design—passing each token twice through its 24 core layers in full 16-bit brain-floating-point precision (**BF16**)—standard frameworks read 75.6 GB of weights for every single generated word and crawl along at 6.4 tokens per second. This engine pairs the untouched full-precision model with **[`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2)** (**DFlash2**, a lightweight companion draft model that guesses several upcoming tokens at once for the main model to verify in parallel) and custom Apple M5 matrix-acceleration shaders to achieve nearly **10x faster single-user generation** and **64 simultaneous users** with 100% mathematically lossless output.
@@ -119,4 +121,4 @@ curl -s http://127.0.0.1:8110/v1/messages \
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) ([the-shop/mitnc](https://github.com/the-shop/mitnc)). Model weights remain subject to their respective upstream licenses.
