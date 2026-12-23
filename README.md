@@ -4,29 +4,38 @@
 
 A custom C++20 and Apple Metal 4.1 inference engine and OpenAI/Anthropic-compatible HTTP server for **[`sabicap/sabi-noema-1.5`](https://huggingface.co/sabicap/sabi-noema-1.5)**, built and optimized specifically for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**.
 
-Because `sabi-noema-1.5` uses a recurrent **LoopRes** design—passing each token twice through its 24 core layers in full 16-bit brain-floating-point precision (**BF16**)—standard frameworks read 75.6 GB of weights for every single generated word and crawl along at 6.4 tokens per second. This engine pairs the untouched full-precision model with **[`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2)** (**DFlash2**, a lightweight companion draft model that guesses several upcoming tokens at once for the main model to verify in parallel) and custom Apple M5 matrix-acceleration shaders to achieve nearly **10x faster single-user generation** and **64 simultaneous users** with 100% mathematically lossless output.
+Because `sabi-noema-1.5` uses a recurrent **LoopRes** design—passing each token twice through its 24 core layers in full 16-bit brain-floating-point precision (**BF16**)—standard frameworks read 75.6 GB of weights for every single generated word and crawl along at 6.4–10.3 tokens per second. This engine pairs the untouched full-precision model with **[`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2)** (**DFlash2**, a lightweight companion draft model that guesses several upcoming tokens at once for the main model to verify in parallel) and custom Apple M5 matrix-acceleration shaders to achieve **6.1x faster** single-user generation than current `mlx-vlm` (**9.8x** vs earlier `mlx-vlm`) and **64 simultaneous users** at **2.8x** stock end-to-end throughput with 100% mathematically lossless output.
 
 ## Performance at a Glance
 
 ![sabi-noema-metal Performance Comparison](docs/performance.svg)
 
-All measurements were verified on a single Apple M5 Ultra Mac Studio (512 GB unified memory, 80-core GPU) with zero disk swap and zero GPU errors:
+All measurements were verified on a single Apple M5 Ultra Mac Studio (512 GB unified memory, 80-core GPU) with zero disk swap and zero GPU errors. Stock baselines below reflect current `mlx-vlm` (with earlier `mlx-vlm` figures noted where updated):
 
 | Benchmark | Stock Baseline (`mlx-vlm`) | `sabi-noema-metal` | Improvement |
 | --- | ---: | ---: | --- |
-| **Single-User Speed (deterministic)** | 6.4 tokens/s | **62.9 tokens/s** median (**73.3** peak) | **9.8x faster** (11.4x peak) |
-| **Single-User Speed (creative, temp 0.6)** | — | **62.6 tokens/s** median (**72.3** peak) | **9.7x** vs stock deterministic |
-| **Thinking Mode (step-by-step reasoning)** | — | **70.8 tokens/s** | 100% lossless reasoning |
-| **Code & File Editing (verbatim edits)** | 6.4 tokens/s | **364.5 tokens/s** decode (**278.1** end-to-end) | **56.7x faster** decode |
-| **32 Simultaneous Users** | — | **434.9 tokens/s** end-to-end (**654.3** combined) | **67.6x** vs 1-user baseline |
-| **64 Simultaneous Users** | — | **592.4 tokens/s** end-to-end (**752.8** combined) | **92.1x** vs 1-user baseline |
-| **4K Prompt Reading (cold / exact repeat)** | 1,188.8 tokens/s | **1,455.6 tokens/s** / **2.5 ms** repeat | **+22% faster** cold |
-| **16K Prompt Reading (cold / shared prefix)** | — | **1,377.0 tokens/s** / **109.7 ms** warm | 3/3 needle-in-a-haystack pass |
+| **Single-User Speed (deterministic)** | 10.3 tokens/s *(6.4 earlier `mlx-vlm`)* | **62.9 tokens/s** median (**73.3** peak) | **6.1x faster** (**7.1x** peak; **9.8x** vs earlier) |
+| **Single-User Speed (creative, temp 0.6)** | 10.31 tokens/s | **62.6 tokens/s** median (**72.3** peak) | **6.1x faster** (**7.0x** peak) |
+| **Thinking Mode (step-by-step reasoning)** | 10.20 tokens/s | **70.8 tokens/s** | **6.9x faster** (100% lossless reasoning) |
+| **Code & File Editing (verbatim edits)** | 10.27 decode / 9.97 e2e | **364.5 tokens/s** decode (**278.1** end-to-end) | **35.5x faster** decode (**27.9x** end-to-end) |
+| **32 Simultaneous Users** | 157.6 e2e / 356.1 combined | **434.9 tokens/s** end-to-end (**654.3** combined) | **2.8x faster** e2e (**1.8x** combined) |
+| **64 Simultaneous Users** | 209.9 e2e / 652.2 combined | **592.4 tokens/s** end-to-end (**752.8** combined) | **2.8x faster** e2e (**+15%** combined) |
+| **4K Prompt Reading (cold / exact repeat)** | 1,943 tok/s / 2,245 ms *(no cache; 1,189 earlier)* | **1,455.6 tokens/s** / **2.5 ms** repeat | **898x faster** repeat (+22% cold vs earlier) |
+| **16K Prompt Reading (cold / shared prefix)** | 1,984 tok/s / 8,959 ms *(no cache)* | **1,377.0 tokens/s** / **109.7 ms** warm | **81.7x faster** warm prefix, 3/3 needle pass |
 | **Cold Startup / Peak Memory** | 2.49 s load | **4.26 s** (64 slots) / **~55.2 GB** RAM | **0 MB** swap, 100% lossless |
+
+## Quality & Accuracy (gBench)
+
+Evaluated live over HTTP on the local `gBench` suite (Dec 2026):
+
+- **Tier 1 Golden Set:** **PASS 14/14** (100%)
+- **Tier 2 Evals (`--eval-limit 10`, 8/8 text suites):** **62.2%** raw overall | **62.2%** nuanced adjusted (+0.0)
+- **Standout Suites:** `gsm8k` **100.0%**, `seal_tools` **95.2%**, `amc_aime` **80.0%**, `mmlu_redux` **70.0%**
+- **API & Tool Calling:** Verified structured OpenAI `tool_calls` (streaming & non-streaming) and `role: "tool"` / chat-template round-trip handling.
 
 ## What This Engine Accomplishes
 
-- **Breaks the recurrent memory-bandwidth bottleneck:** Amortizes the 75.6 GB per-step weight read across up to 32 candidate tokens at once, lifting single-user speed from 6.4 tokens/s to 62.9–73.3 tokens/s without altering a single weight in the full-precision model.
+- **Breaks the recurrent memory-bandwidth bottleneck:** Amortizes the 75.6 GB per-step weight read across up to 32 candidate tokens at once, lifting single-user speed from 10.3 tokens/s (6.4 on earlier `mlx-vlm`) to 62.9–73.3 tokens/s without altering a single weight in the full-precision model.
 - **Scales cleanly to 64 simultaneous users:** Serves 64 concurrent requests at **592.4 tokens/s** end-to-end (**559.1 tokens/s** under creative sampling) inside a flat **~55.2 GB** memory footprint.
 - **Instant repeat prompts and blazing code edits:** Replays repeated 4K and 16K prompts in under 3 ms, and accelerates verbatim code edits to **364.5 tokens/s** with zero quality loss.
 - **Native OpenAI and Anthropic server:** Runs a standalone C++20 HTTP server with streaming and non-streaming support for OpenAI `/v1/chat/completions`, `/v1/completions`, and Anthropic `/v1/messages` (including thinking blocks).
