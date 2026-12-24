@@ -5,6 +5,7 @@ set -euo pipefail
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$DIR"
+if [[ -f "$DIR/.env" ]]; then set -a; source "$DIR/.env"; set +a; fi
 
 HOST="${SABI_HOST:-${HOST:-0.0.0.0}}"
 PORT="${SABI_PORT:-${PORT:-8110}}"
@@ -18,11 +19,11 @@ detect_dir() {
 }
 if [[ -n "${SABI_MODEL_DIR:-}" ]]; then MODEL_DIR="$SABI_MODEL_DIR"
 elif [[ -n "${MODEL_DIR:-}" ]]; then MODEL_DIR="$MODEL_DIR"
-else MODEL_DIR="$(detect_dir "$HOME/apps/ai/models/sabicap/sabi-noema-1.5" "/Users/Shared/ai/models/sabicap/sabi-noema-1.5" "$HOME/models/sabicap/sabi-noema-1.5")"
+else MODEL_DIR="$(detect_dir "$HOME/models/sabicap/sabi-noema-1.5")"
 fi
 if [[ -n "${SABI_DFLASH_DIR:-}" ]]; then DFLASH_DIR="$SABI_DFLASH_DIR"
 elif [[ -n "${DRAFT_DIR:-}" ]]; then DFLASH_DIR="$DRAFT_DIR"
-else DFLASH_DIR="$(detect_dir "$HOME/apps/ai/models/incoai/Qwen3.8-27B-DFlash2" "/Users/Shared/ai/models/incoai/Qwen3.8-27B-DFlash2" "$HOME/models/incoai/Qwen3.8-27B-DFlash2")"
+else DFLASH_DIR="$(detect_dir "$HOME/models/incoai/Qwen3.8-27B-DFlash2")"
 fi
 PYTHON_BIN="${SABI_PYTHON:-${DIR}/.venv/bin/python}"
 export SABI_PYTHON="$PYTHON_BIN"
