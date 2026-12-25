@@ -208,14 +208,14 @@ public:
             free(lbuf);
         }
         if (resp.empty()) { res.error = "empty tokenizer response"; return res; }
-        if (resp.find("\"error\"") != std::string::npos) {
+        if (resp.rfind("{\"error\"", 0) == 0) {
             res.error = resp;
             return res;
         }
 
-        auto find_val = [&](const char* key) -> size_t {
+        auto find_val_from = [&](const char* key, size_t start_pos) -> size_t {
             std::string pat = std::string("\"") + key + "\"";
-            size_t p = resp.find(pat);
+            size_t p = resp.find(pat, start_pos);
             if (p == std::string::npos) return std::string::npos;
             p = resp.find(':', p + pat.size());
             if (p == std::string::npos) return std::string::npos;
@@ -224,12 +224,12 @@ public:
             return p;
         };
 
-        size_t p = find_val("ids");
+        size_t p = find_val_from("ids", 0);
         if (p == std::string::npos || resp[p] != '[') { res.error = "missing ids"; return res; }
         ++p;
         while (p < resp.size()) {
             BpeDetokenizer::skip_ws(resp, p);
-            if (p >= resp.size() || resp[p] == ']') break;
+            if (p >= resp.size() || resp[p] == ']') { if (p < resp.size()) ++p; break; }
             if (resp[p] == ',') { ++p; continue; }
             char* endp = nullptr;
             long v = std::strtol(resp.c_str() + p, &endp, 10);
@@ -237,6 +237,11 @@ public:
             res.ids.push_back((int32_t)v);
             p = (size_t)(endp - resp.c_str());
         }
+        size_t meta_off = p;
+        auto find_val = [&](const char* key) -> size_t {
+            size_t q = find_val_from(key, meta_off);
+            return (q != std::string::npos) ? q : find_val_from(key, 0);
+        };
         if ((p = find_val("in_thinking")) != std::string::npos) res.in_thinking = (resp.compare(p, 4, "true") == 0);
         if ((p = find_val("stream")) != std::string::npos) res.stream = (resp.compare(p, 4, "true") == 0);
         if ((p = find_val("max_tokens")) != std::string::npos) res.max_tokens = std::max(1, (int)std::strtol(resp.c_str() + p, nullptr, 10));
@@ -364,6 +369,16 @@ struct GenRequest {
         q.pop_front();
         return true;
     }
+
+    bool pop_event_for(StreamEvent& out, int timeout_ms) {
+        std::unique_lock<std::mutex> lk(q_mu);
+        if (!q_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&]() { return !q.empty(); })) {
+            return false;
+        }
+        out = q.front();
+        q.pop_front();
+        return true;
+    }
 };
 
 struct ActiveSlot {
@@ -398,9 +413,10 @@ public:
     std::vector<uint32_t> free_slots;
     std::thread worker_thread;
 
-    // Move 37 R10: 64-Block Elastic Contiguous Global KV Pool Allocator (64 x 4K = 262,144 tokens, span=1..8)
-    uint64_t kv_blk_mask_ = 0ull;
-    uint64_t kv_blk_gen_[64] = {};
+    // Elastic Contiguous Global KV Pool Allocator (up to 128 x 4K = 524,288 tokens, span=1..64 -> up to 262,144/slot!)
+    uint32_t num_kv_blocks_ = SabiEngine::NUM_KV_BLOCKS;
+    uint8_t  kv_blk_used_[SabiEngine::MAX_KV_BLOCKS] = {};
+    uint64_t kv_blk_gen_[SabiEngine::MAX_KV_BLOCKS] = {};
     uint64_t kv_gen_clock_ = 0ull;
     int      slot_kv_blk_[SabiEngine::MAX_SLOTS];
     uint32_t slot_kv_span_[SabiEngine::MAX_SLOTS] = {};
@@ -413,10 +429,13 @@ public:
     void start(SabiEngine* e, uint32_t slots) {
         eng = e;
         max_slots = std::min(slots, (uint32_t)SabiEngine::MAX_SLOTS);
+        num_kv_blocks_ = std::min(eng->num_kv_blocks(), (uint32_t)SabiEngine::MAX_KV_BLOCKS);
         free_slots.clear();
-        kv_blk_mask_ = 0ull;
         kv_gen_clock_ = 0ull;
-        for (uint32_t i = 0; i < 64u; ++i) kv_blk_gen_[i] = 0ull;
+        for (uint32_t i = 0; i < SabiEngine::MAX_KV_BLOCKS; ++i) {
+            kv_blk_used_[i] = 0u;
+            kv_blk_gen_[i] = 0ull;
+        }
         for (uint32_t i = 0; i < SabiEngine::MAX_SLOTS; ++i) {
             slot_kv_blk_[i] = -1;
             slot_kv_span_[i] = 0u;
@@ -426,46 +445,78 @@ public:
         worker_thread = std::thread([this]() { run(); });
     }
 
-    static inline uint64_t span_bitmask(uint32_t base, uint32_t span) {
-        return (span >= 64u) ? ~0ull : (((1ull << span) - 1ull) << base);
+    uint32_t max_slot_span() const {
+        uint32_t s = (eng->max_ctx() + SabiEngine::KV_BLOCK_TOK - 1u) / SabiEngine::KV_BLOCK_TOK;
+        return std::clamp(s, 1u, num_kv_blocks_);
     }
 
-    uint32_t desired_kv_span(uint32_t plen, int max_toks) const {
+    uint32_t count_free_kv_blocks() const {
+        uint32_t c = 0u;
+        for (uint32_t b = 0; b < num_kv_blocks_; ++b) if (!kv_blk_used_[b]) ++c;
+        return c;
+    }
+
+    uint32_t desired_kv_span(uint32_t plen, int max_toks, uint32_t extra_queue_reserve = 0u) const {
         uint32_t cap = eng->max_ctx();
-        uint32_t mt = (max_toks > 0) ? (uint32_t)std::min(max_toks, 4096) : 512u;
-        uint32_t need = std::min(cap, plen + mt + 32u);
-        uint32_t span = (need + SabiEngine::KV_BLOCK_TOK - 1u) / SabiEngine::KV_BLOCK_TOK;
-        return std::clamp(span, 1u, 8u);
+        uint32_t mspan = max_slot_span();
+        uint32_t min_span = std::clamp((plen + 64u + SabiEngine::KV_BLOCK_TOK - 1u) / SabiEngine::KV_BLOCK_TOK, 1u, mspan);
+        uint32_t mt = (max_toks > 0) ? (uint32_t)std::min<int64_t>((int64_t)max_toks, (int64_t)cap) : 512u;
+        uint32_t need = (uint32_t)std::min<uint64_t>((uint64_t)cap, (uint64_t)plen + (uint64_t)mt + 32ull);
+        uint32_t span = std::clamp((need + SabiEngine::KV_BLOCK_TOK - 1u) / SabiEngine::KV_BLOCK_TOK, min_span, mspan);
+        // Fair-share headroom cap during concurrent bursts so one request's max_tokens doesn't starve queued slots!
+        if (extra_queue_reserve > 0u && span > min_span) {
+            uint32_t free_blks = count_free_kv_blocks();
+            uint32_t fair_cap = (free_blks > extra_queue_reserve) ? (free_blks - extra_queue_reserve) : min_span;
+            if (fair_cap < min_span) fair_cap = min_span;
+            if (span > fair_cap) span = fair_cap;
+        }
+        return span;
     }
 
     int find_free_kv_run(uint32_t span) const {
-        for (uint32_t b = 0; b + span <= SabiEngine::NUM_KV_BLOCKS; ++b) {
-            if ((kv_blk_mask_ & span_bitmask(b, span)) == 0ull) return (int)b;
+        if (span == 0u || span > num_kv_blocks_) return -1;
+        uint32_t run = 0u;
+        for (uint32_t b = 0; b < num_kv_blocks_; ++b) {
+            if (!kv_blk_used_[b]) {
+                if (++run == span) return (int)(b + 1u - span);
+            } else {
+                run = 0u;
+            }
         }
         return -1;
     }
 
-    bool alloc_kv_for_slot(uint32_t sid, uint32_t plen, int max_toks) {
-        uint32_t min_span = std::clamp((plen + 64u + SabiEngine::KV_BLOCK_TOK - 1u) / SabiEngine::KV_BLOCK_TOK, 1u, 8u);
-        uint32_t span = desired_kv_span(plen, max_toks);
-        // Fast-path: preserve live-slot FA KV if its previous span is still free & untouched!
-        if (slot_kv_blk_[sid] >= 0 && slot_kv_span_[sid] >= span && slot_kv_gen_[sid] > 0ull) {
+    bool alloc_kv_for_slot(uint32_t sid, uint32_t plen, int max_toks, uint32_t extra_queue_reserve = 0u) {
+        uint32_t mspan = max_slot_span();
+        uint32_t min_span = std::clamp((plen + 64u + SabiEngine::KV_BLOCK_TOK - 1u) / SabiEngine::KV_BLOCK_TOK, 1u, mspan);
+        uint32_t span = desired_kv_span(plen, max_toks, extra_queue_reserve);
+        // Fast-path: preserve live-slot FA KV if its previous span is still free & untouched (supports in-place trailing growth!)
+        if (slot_kv_blk_[sid] >= 0 && slot_kv_span_[sid] > 0u && slot_kv_gen_[sid] > 0ull) {
             uint32_t prev_b = (uint32_t)slot_kv_blk_[sid];
-            uint64_t m = span_bitmask(prev_b, span);
-            if ((kv_blk_mask_ & m) == 0ull) {
-                bool untouched = true;
+            uint32_t prev_s = slot_kv_span_[sid];
+            if (prev_b + span <= num_kv_blocks_) {
+                uint32_t check_live = std::min(prev_s, span);
+                bool ok = true;
                 for (uint32_t k = 0; k < span; ++k) {
-                    if (kv_blk_gen_[prev_b + k] != slot_kv_gen_[sid]) { untouched = false; break; }
+                    if (kv_blk_used_[prev_b + k]) { ok = false; break; }
                 }
-                if (untouched) {
-                    kv_blk_mask_ |= m;
+                if (ok) {
+                    for (uint32_t k = 0; k < check_live; ++k) {
+                        if (kv_blk_gen_[prev_b + k] != slot_kv_gen_[sid]) { ok = false; break; }
+                    }
+                }
+                if (ok) {
+                    for (uint32_t k = 0; k < span; ++k) {
+                        kv_blk_used_[prev_b + k] = 1u;
+                        kv_blk_gen_[prev_b + k] = slot_kv_gen_[sid];
+                    }
                     slot_kv_span_[sid] = span;
                     eng->set_slot_kv((int)sid, prev_b * SabiEngine::KV_BLOCK_TOK, span * SabiEngine::KV_BLOCK_TOK, false);
                     return true;
                 }
             }
         }
-        // Try desired span, gracefully tightening down to min_span under heavy c64 burst pressure
+        // Try desired span, gracefully tightening down to min_span under heavy burst pressure
         int base = -1;
         uint32_t chosen_span = span;
         while (chosen_span >= min_span) {
@@ -475,9 +526,11 @@ public:
             --chosen_span;
         }
         if (base < 0) return false;
-        kv_blk_mask_ |= span_bitmask((uint32_t)base, chosen_span);
         uint64_t g = ++kv_gen_clock_;
-        for (uint32_t k = 0; k < chosen_span; ++k) kv_blk_gen_[(uint32_t)base + k] = g;
+        for (uint32_t k = 0; k < chosen_span; ++k) {
+            kv_blk_used_[(uint32_t)base + k] = 1u;
+            kv_blk_gen_[(uint32_t)base + k] = g;
+        }
         slot_kv_blk_[sid] = base;
         slot_kv_span_[sid] = chosen_span;
         slot_kv_gen_[sid] = g;
@@ -485,9 +538,56 @@ public:
         return true;
     }
 
+    // Grow an active slot's KV span during long generation (zero-copy in-place if trailing blocks free, else GPU DMA relocate!)
+    bool try_grow_kv_for_slot(uint32_t sid, uint32_t add_blocks = 2u) {
+        if (slot_kv_blk_[sid] < 0) return false;
+        uint32_t cur_b = (uint32_t)slot_kv_blk_[sid];
+        uint32_t cur_s = slot_kv_span_[sid];
+        uint32_t mspan = max_slot_span();
+        if (cur_s >= mspan) return false;
+        uint32_t want_add = std::min(add_blocks, mspan - cur_s);
+        // 1. Zero-copy in-place trailing growth
+        uint32_t avail = 0u;
+        while (avail < want_add && (cur_b + cur_s + avail) < num_kv_blocks_ && !kv_blk_used_[cur_b + cur_s + avail]) {
+            ++avail;
+        }
+        if (avail > 0u) {
+            for (uint32_t k = 0; k < avail; ++k) {
+                kv_blk_used_[cur_b + cur_s + k] = 1u;
+                kv_blk_gen_[cur_b + cur_s + k] = slot_kv_gen_[sid];
+            }
+            slot_kv_span_[sid] = cur_s + avail;
+            eng->extend_slot_kv_inplace((int)sid, slot_kv_span_[sid] * SabiEngine::KV_BLOCK_TOK);
+            return true;
+        }
+        // 2. Relocate to a larger non-overlapping contiguous free run via GPU DMA
+        uint32_t new_span = cur_s + want_add;
+        while (new_span > cur_s) {
+            int nb = find_free_kv_run(new_span);
+            if (nb >= 0) {
+                uint64_t g = ++kv_gen_clock_;
+                for (uint32_t k = 0; k < new_span; ++k) {
+                    kv_blk_used_[(uint32_t)nb + k] = 1u;
+                    kv_blk_gen_[(uint32_t)nb + k] = g;
+                }
+                eng->relocate_slot_kv((int)sid, (uint32_t)nb * SabiEngine::KV_BLOCK_TOK, new_span * SabiEngine::KV_BLOCK_TOK);
+                for (uint32_t k = 0; k < cur_s; ++k) kv_blk_used_[cur_b + k] = 0u;
+                slot_kv_blk_[sid] = nb;
+                slot_kv_span_[sid] = new_span;
+                slot_kv_gen_[sid] = g;
+                return true;
+            }
+            --new_span;
+        }
+        return false;
+    }
+
     void free_kv_for_slot(uint32_t sid) {
         if (slot_kv_blk_[sid] >= 0 && slot_kv_span_[sid] > 0u) {
-            kv_blk_mask_ &= ~span_bitmask((uint32_t)slot_kv_blk_[sid], slot_kv_span_[sid]);
+            uint32_t b = (uint32_t)slot_kv_blk_[sid];
+            for (uint32_t k = 0; k < slot_kv_span_[sid] && (b + k) < num_kv_blocks_; ++k) {
+                kv_blk_used_[b + k] = 0u;
+            }
         }
     }
 
@@ -669,7 +769,8 @@ public:
                     uint32_t plen = (uint32_t)req->prompt_ids.size();
                     if (free_slots.empty()) { deferred_reqs.push_back(std::move(req)); continue; }
                     uint32_t sid = free_slots.front();
-                    if (!alloc_kv_for_slot(sid, plen, req->max_tokens)) {
+                    uint32_t q_res = (uint32_t)((bat_reqs.size() - 1u - i) + single_reqs.size());
+                    if (!alloc_kv_for_slot(sid, plen, req->max_tokens, q_res)) {
                         deferred_reqs.push_back(std::move(req));
                         continue;
                     }
@@ -720,11 +821,13 @@ public:
                 sync_stats();
             }
 
-            for (auto& req : single_reqs) {
+            for (size_t si = 0; si < single_reqs.size(); ++si) {
+                auto& req = single_reqs[si];
                 if (free_slots.empty()) { deferred_reqs.push_back(std::move(req)); continue; }
                 uint32_t sid = eng->pick_best_slot(free_slots, req->prompt_ids);
                 uint32_t plen = (uint32_t)req->prompt_ids.size();
-                if (!alloc_kv_for_slot(sid, plen, req->max_tokens)) {
+                uint32_t q_res = (uint32_t)(single_reqs.size() - 1u - si);
+                if (!alloc_kv_for_slot(sid, plen, req->max_tokens, q_res)) {
                     deferred_reqs.push_back(std::move(req));
                     continue;
                 }
@@ -742,8 +845,19 @@ public:
                 double pf_ms = 0.0;
                 int32_t first_tok = eng->prefill_slot_cached(
                     (int)sid, req->prompt_ids, eng->dflash_enabled(),
-                    r.temp, r.top_k, r.top_p, r.rng, &cached, &pf_ms
+                    r.temp, r.top_k, r.top_p, r.rng, &cached, &pf_ms, &req->cancelled
                 );
+                if (req->cancelled.load(std::memory_order_relaxed)) {
+                    StreamEvent done;
+                    done.type = StreamEvent::DONE;
+                    done.prompt_tokens = plen;
+                    done.cached_tokens = cached;
+                    req->push_event(done);
+                    r.active = false;
+                    free_kv_for_slot(sid);
+                    free_slots.push_back(sid);
+                    continue;
+                }
                 r.cur_tok = first_tok;
 
                 ActiveSlot sl;
@@ -809,13 +923,26 @@ public:
                 ActiveSlot& sl = it->second;
                 auto& r = rt[sid];
                 int rem = sl.req->max_tokens - (int)sl.gen_tokens;
+                uint32_t slen = eng->seq_len((int)sid);
                 uint32_t scap = eng->slot_max_ctx((int)sid);
-                uint32_t room = (eng->seq_len((int)sid) + 1u < scap) ? (scap - eng->seq_len((int)sid) - 1u) : 0u;
+                if (slen + 10u >= scap && scap < eng->max_ctx()) {
+                    try_grow_kv_for_slot(sid, 4u);
+                    scap = eng->slot_max_ctx((int)sid);
+                }
+                uint32_t room = (slen + 1u < scap) ? (scap - slen - 1u) : 0u;
                 cnt_c1 = 0;
-                int rc = 0;
                 if (rem <= 0 || room == 0u) {
-                    rc = -1;
-                } else if (eng->dflash_enabled() && rem >= 2 && room >= 10u) {
+                    StreamEvent done;
+                    done.type = StreamEvent::DONE;
+                    done.prompt_tokens = sl.prompt_tokens;
+                    done.cached_tokens = sl.cached_tokens;
+                    done.gen_tokens = sl.gen_tokens;
+                    done.finish_length = true;
+                    sl.req->push_event(done);
+                    release_slot_id(sid);
+                    continue;
+                }
+                if (eng->dflash_enabled() && rem >= 2 && room >= 10u && (slen + 10u <= eng->dflash_max_ctx())) {
                     std::vector<int32_t> em;
                     em.reserve(128);
                     int32_t bonus = eng->dflash2_step_slot((int)sid, r.cur_tok, r.temp, r.top_k, r.top_p, r.rng, em, (uint32_t)std::min(rem, 128));
@@ -837,10 +964,43 @@ public:
                     cnt_c1 = 1;
                 }
                 sync_stats();
-                if (rc != 0 || cnt_c1 <= 0 || handle_tokens(sl, out_c1, cnt_c1)) {
+                if (cnt_c1 <= 0) {
+                    StreamEvent done;
+                    done.type = StreamEvent::DONE;
+                    done.prompt_tokens = sl.prompt_tokens;
+                    done.cached_tokens = sl.cached_tokens;
+                    done.gen_tokens = sl.gen_tokens;
+                    done.finish_length = true;
+                    sl.req->push_event(done);
+                    release_slot_id(sid);
+                } else if (handle_tokens(sl, out_c1, cnt_c1)) {
                     release_slot_id(sid);
                 }
             } else {
+                // Per-slot room check & dynamic KV growth: only finish slots that actually hit max_ctx/full pool!
+                std::vector<uint32_t> full_drop;
+                for (auto& kv : active) {
+                    uint32_t sid = kv.first;
+                    uint32_t slen = eng->seq_len((int)sid);
+                    uint32_t scap = eng->slot_max_ctx((int)sid);
+                    if (slen + 10u >= scap && scap < eng->max_ctx()) {
+                        try_grow_kv_for_slot(sid, 2u);
+                        scap = eng->slot_max_ctx((int)sid);
+                    }
+                    if (slen + 1u >= scap) {
+                        StreamEvent done;
+                        done.type = StreamEvent::DONE;
+                        done.prompt_tokens = kv.second.prompt_tokens;
+                        done.cached_tokens = kv.second.cached_tokens;
+                        done.gen_tokens = kv.second.gen_tokens;
+                        done.finish_length = true;
+                        kv.second.req->push_event(done);
+                        full_drop.push_back(sid);
+                    }
+                }
+                for (uint32_t sid : full_drop) release_slot_id(sid);
+                if (active.size() <= 1u) continue;
+
                 int32_t n_act = 0;
                 for (auto& kv : active) {
                     if (n_act >= (int32_t)max_slots) break;
@@ -852,32 +1012,16 @@ public:
                 float top_ps[SabiEngine::MAX_SLOTS];
                 uint64_t rngs[SabiEngine::MAX_SLOTS];
                 bool all_df_room = eng->dflash_enabled();
-                bool room_ok = true;
                 for (int32_t i = 0; i < n_act; ++i) {
                     int s = sids[i];
                     uint32_t slen = eng->seq_len(s);
                     uint32_t scap = eng->slot_max_ctx(s);
-                    if (slen + 1u >= scap) { room_ok = false; break; }
-                    if (slen + 10u >= scap) all_df_room = false;
+                    if (slen + 10u >= scap || slen + 10u > eng->dflash_max_ctx()) all_df_room = false;
                     anchors[i] = rt[s].cur_tok;
                     temps[i]   = rt[s].temp;
                     top_ks[i]  = rt[s].top_k;
                     top_ps[i]  = rt[s].top_p;
                     rngs[i]    = rt[s].rng;
-                }
-                if (!room_ok) {
-                    for (int32_t i = 0; i < n_act; ++i) {
-                        uint32_t sid = (uint32_t)sids[i];
-                        auto& sl = active[sid];
-                        StreamEvent done;
-                        done.type = StreamEvent::DONE;
-                        done.prompt_tokens = sl.prompt_tokens;
-                        done.cached_tokens = sl.cached_tokens;
-                        done.gen_tokens = sl.gen_tokens;
-                        sl.req->push_event(done);
-                        release_slot_id(sid);
-                    }
-                    continue;
                 }
                 if (all_df_room) {
                     eng->dflash2_batch_step_k7(sids, anchors, temps, top_ks, top_ps, rngs, (uint32_t)n_act, out_batch, cnt_batch);
@@ -989,8 +1133,9 @@ struct HttpRequest {
 };
 
 static bool read_http_request(int fd, std::string& buf, HttpRequest& req) {
+    static constexpr size_t MAX_HTTP_BODY = 128ull * 1024 * 1024;
     size_t hdr_end = std::string::npos;
-    char tmp[8192];
+    char tmp[65536];
     while ((hdr_end = buf.find("\r\n\r\n")) == std::string::npos) {
         ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
         if (r <= 0) return false;
@@ -1059,6 +1204,7 @@ static bool read_http_request(int fd, std::string& buf, HttpRequest& req) {
                 buf.erase(0, 2);
                 break;
             }
+            if (req.body.size() + csz > MAX_HTTP_BODY) return false;
             while (buf.size() < csz + 2) {
                 ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
                 if (r <= 0) return false;
@@ -1068,6 +1214,8 @@ static bool read_http_request(int fd, std::string& buf, HttpRequest& req) {
             buf.erase(0, csz + 2);
         }
     } else if (content_length > 0) {
+        if (content_length > MAX_HTTP_BODY) return false;
+        buf.reserve(std::min<size_t>(content_length, (size_t)(64ull * 1024 * 1024)));
         while (buf.size() < content_length) {
             ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
             if (r <= 0) return false;
@@ -1086,22 +1234,24 @@ static std::string make_health_json(ServerCtx* sc, bool include_status) {
     uint64_t emit = sc->worker->st_emitted.load(std::memory_order_relaxed);
     double mean_em = cyc ? ((double)emit / (double)cyc) : 0.0;
     double acc_pct = prop ? (100.0 * (double)acc / (double)prop) : 0.0;
-    char buf[512];
+    char buf[640];
     if (include_status) {
         snprintf(buf, sizeof(buf),
             "{\"status\":\"ok\",\"engine\":\"sabi-noema-metal\",\"slots\":%u,"
+            "\"max_ctx\":%u,\"kv_pool_tokens\":%u,"
             "\"dflash2\":{\"cycles\":%llu,\"proposed\":%llu,\"accepted\":%llu,\"emitted\":%llu,"
             "\"mean_emit\":%.3f,\"accept_pct\":%.2f}}",
-            sc->worker->max_slots,
+            sc->worker->max_slots, sc->eng->max_ctx(), sc->eng->total_kv_tok(),
             (unsigned long long)cyc, (unsigned long long)prop,
             (unsigned long long)acc, (unsigned long long)emit,
             mean_em, acc_pct);
     } else {
         snprintf(buf, sizeof(buf),
             "{\"engine\":\"sabi-noema-metal\",\"slots\":%u,"
+            "\"max_ctx\":%u,\"kv_pool_tokens\":%u,"
             "\"dflash2\":{\"cycles\":%llu,\"proposed\":%llu,\"accepted\":%llu,\"emitted\":%llu,"
             "\"mean_emit\":%.3f,\"accept_pct\":%.2f}}",
-            sc->worker->max_slots,
+            sc->worker->max_slots, sc->eng->max_ctx(), sc->eng->total_kv_tok(),
             (unsigned long long)cyc, (unsigned long long)prop,
             (unsigned long long)acc, (unsigned long long)emit,
             mean_em, acc_pct);
@@ -1527,12 +1677,21 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
     ParsedPrompt pp;
     { TokGuard tg(sc->worker->inflight_tok); pp = sc->tok_client->parse_and_tokenize(req.body, "openai"); }
     if (!pp.ok) {
-        return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
+        return send_http_json(fd, 400, "Bad Request", "{\"error\":{\"message\":\"" + json_escape(pp.error) + "\",\"type\":\"invalid_request_error\"}}", req.keep_alive);
+    }
+    uint32_t mctx = sc->eng->max_ctx();
+    if (pp.ids.size() >= mctx) {
+        char ebuf[256];
+        snprintf(ebuf, sizeof(ebuf),
+            "{\"error\":{\"message\":\"Prompt length (%zu tokens) exceeds maximum context length (%u tokens).\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}",
+            pp.ids.size(), mctx);
+        return send_http_json(fd, 400, "Bad Request", std::string(ebuf), req.keep_alive);
     }
 
     auto greq = std::make_shared<GenRequest>();
+    uint32_t avail_out = mctx - (uint32_t)pp.ids.size();
     greq->prompt_ids = std::move(pp.ids);
-    greq->max_tokens = pp.max_tokens;
+    greq->max_tokens = std::max(1, std::min<int>(pp.max_tokens, (int)avail_out));
     greq->temperature = pp.temperature;
     greq->top_p = pp.top_p;
     greq->top_k = pp.top_k;
@@ -1555,7 +1714,11 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
         bool first_delta = true;
         ToolStreamFilter tool_filter;
         StreamEvent ev;
-        while (greq->pop_event(ev)) {
+        while (true) {
+            if (!greq->pop_event_for(ev, 10000)) {
+                if (!send_chunk(fd, ": keepalive\n\n")) { greq->cancelled.store(true); return false; }
+                continue;
+            }
             pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
             if (ev.type == StreamEvent::TOKENS) {
                 std::string sse_batch;
@@ -1723,12 +1886,21 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
     ParsedPrompt pp;
     { TokGuard tg(sc->worker->inflight_tok); pp = sc->tok_client->parse_and_tokenize(req.body, "completions"); }
     if (!pp.ok) {
-        return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
+        return send_http_json(fd, 400, "Bad Request", "{\"error\":{\"message\":\"" + json_escape(pp.error) + "\",\"type\":\"invalid_request_error\"}}", req.keep_alive);
+    }
+    uint32_t mctx = sc->eng->max_ctx();
+    if (pp.ids.size() >= mctx) {
+        char ebuf[256];
+        snprintf(ebuf, sizeof(ebuf),
+            "{\"error\":{\"message\":\"Prompt length (%zu tokens) exceeds maximum context length (%u tokens).\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}",
+            pp.ids.size(), mctx);
+        return send_http_json(fd, 400, "Bad Request", std::string(ebuf), req.keep_alive);
     }
 
     auto greq = std::make_shared<GenRequest>();
+    uint32_t avail_out = mctx - (uint32_t)pp.ids.size();
     greq->prompt_ids = std::move(pp.ids);
-    greq->max_tokens = pp.max_tokens;
+    greq->max_tokens = std::max(1, std::min<int>(pp.max_tokens, (int)avail_out));
     greq->temperature = pp.temperature;
     greq->top_p = pp.top_p;
     greq->top_k = pp.top_k;
@@ -1748,7 +1920,11 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
     if (pp.stream) {
         if (!send_sse_headers(fd, req.keep_alive)) { greq->cancelled.store(true); return false; }
         StreamEvent ev;
-        while (greq->pop_event(ev)) {
+        while (true) {
+            if (!greq->pop_event_for(ev, 10000)) {
+                if (!send_chunk(fd, ": keepalive\n\n")) { greq->cancelled.store(true); return false; }
+                continue;
+            }
             pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
             if (ev.type == StreamEvent::TOKENS) {
                 std::string delta;
@@ -1850,12 +2026,21 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
     ParsedPrompt pp;
     { TokGuard tg(sc->worker->inflight_tok); pp = sc->tok_client->parse_and_tokenize(req.body, "anthropic"); }
     if (!pp.ok) {
-        return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
+        return send_http_json(fd, 400, "Bad Request", "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"" + json_escape(pp.error) + "\"}}", req.keep_alive);
+    }
+    uint32_t mctx = sc->eng->max_ctx();
+    if (pp.ids.size() >= mctx) {
+        char ebuf[256];
+        snprintf(ebuf, sizeof(ebuf),
+            "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Prompt length (%zu tokens) exceeds maximum context length (%u tokens).\"}}",
+            pp.ids.size(), mctx);
+        return send_http_json(fd, 400, "Bad Request", std::string(ebuf), req.keep_alive);
     }
 
     auto greq = std::make_shared<GenRequest>();
+    uint32_t avail_out = mctx - (uint32_t)pp.ids.size();
     greq->prompt_ids = std::move(pp.ids);
-    greq->max_tokens = pp.max_tokens;
+    greq->max_tokens = std::max(1, std::min<int>(pp.max_tokens, (int)avail_out));
     greq->temperature = pp.temperature;
     greq->top_p = pp.top_p;
     greq->top_k = pp.top_k;
@@ -1882,7 +2067,11 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
         int cur_btype = -1;
         std::string content_tail;
         StreamEvent ev;
-        while (greq->pop_event(ev)) {
+        while (true) {
+            if (!greq->pop_event_for(ev, 10000)) {
+                if (!send_chunk(fd, ": keepalive\n\n")) { greq->cancelled.store(true); return false; }
+                continue;
+            }
             pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
             if (ev.type == StreamEvent::TOKENS) {
                 std::string sse_batch;
@@ -2057,7 +2246,7 @@ int main(int argc, char** argv) {
     std::string model_name = getenv("SABI_MODEL_NAME") ? getenv("SABI_MODEL_NAME") : (getenv("MODEL_NAME") ? getenv("MODEL_NAME") : "sabi-noema-1.5");
     std::string host       = getenv("SABI_HOST")       ? getenv("SABI_HOST")       : (getenv("HOST") ? getenv("HOST") : "0.0.0.0");
     int port               = getenv("SABI_PORT")       ? atoi(getenv("SABI_PORT")) : (getenv("PORT") ? atoi(getenv("PORT")) : 8110);
-    uint32_t max_ctx       = getenv("SABI_MAX_CTX")    ? (uint32_t)atoi(getenv("SABI_MAX_CTX")) : (getenv("MAX_CTX") ? (uint32_t)atoi(getenv("MAX_CTX")) : 32768u);
+    uint32_t max_ctx       = getenv("SABI_MAX_CTX")    ? (uint32_t)atoi(getenv("SABI_MAX_CTX")) : (getenv("MAX_CTX") ? (uint32_t)atoi(getenv("MAX_CTX")) : 262144u);
     uint32_t slots         = getenv("SABI_SLOTS")      ? (uint32_t)atoi(getenv("SABI_SLOTS"))   : (uint32_t)SabiEngine::MAX_SLOTS;
     std::string shader_path;
     std::string repo_dir = ".";
@@ -2074,7 +2263,7 @@ int main(int argc, char** argv) {
         else if (a == "--slots") slots = (uint32_t)atoi(next().c_str());
         else if (a == "--shader" || a == "--metallib") shader_path = next();
         else if (a == "--repo-dir") repo_dir = next();
-        else if (a == "--disable-dflash") setenv("SABI_DISABLE_DFLASH", "1", 1);
+        else if (a == "--disable-dflash") { setenv("SABI_NO_DFLASH", "1", 1); setenv("SABI_DISABLE_DFLASH", "1", 1); }
     }
 
     if (shader_path.empty()) {
@@ -2140,8 +2329,8 @@ int main(int argc, char** argv) {
     g_listen_fd.store(lfd);
 
     double ready_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    fprintf(stderr, "[sabi-http] Ready on http://%s:%d in %.2fs (slots=%u, max_ctx=%u, dflash=%d)\n",
-            host.c_str(), port, ready_s, worker.max_slots, max_ctx, eng.dflash_enabled() ? 1 : 0);
+    fprintf(stderr, "[sabi-http] Ready on http://%s:%d in %.2fs (slots=%u, max_ctx=%u, kv_pool=%u, dflash=%d)\n",
+            host.c_str(), port, ready_s, worker.max_slots, eng.max_ctx(), eng.total_kv_tok(), eng.dflash_enabled() ? 1 : 0);
 
     while (!g_shutdown.load()) {
         sockaddr_in cli{};

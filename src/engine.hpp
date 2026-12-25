@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -103,7 +104,8 @@ class SabiEngine {
 public:
     static constexpr uint32_t MAX_SLOTS        = 64;
     static constexpr uint32_t KV_BLOCK_TOK     = 4096;
-    static constexpr uint32_t NUM_KV_BLOCKS    = 64;     // 64 x 4K = 262,144 elastic contiguous KV tokens (24.0 GiB lazy!)
+    static constexpr uint32_t NUM_KV_BLOCKS    = 64;     // Legacy baseline block count (64 x 4K = 262,144 tokens = 24.0 GiB lazy)
+    static constexpr uint32_t MAX_KV_BLOCKS    = 128;    // Up to 128 x 4K = 524,288 elastic contiguous KV tokens (48.0 GiB lazy on 512 GiB M5 Ultra!)
     static constexpr uint32_t MAX_PREFIX_SLOTS = 2;
     static constexpr uint32_t PREFILL_CHUNK    = 2048;
     static constexpr uint32_t MAX_VERIFY_B     = 256;
@@ -144,7 +146,7 @@ public:
         dp(p_argmax1_); dp(p_argmax2_); dp(p_topk_s1_); dp(p_topk_s2_); dp(p_topk16_1_); dp(p_topk16_2_);
         dp(p_gdn_conv_); dp(p_gdn_conv_pf_); dp(p_gdn_gb_); dp(p_gdn_rec_); dp(p_gdn_rec_4dv_); dp(p_gdn_wy1_); dp(p_gdn_wy2_); dp(p_gdn_norm_gate_);
         dp(p_gdn_save_x_); dp(p_gdn_conv_commit_);
-        dp(p_fa_prep_); dp(p_fa_dec_); dp(p_fa_prep_tree_); dp(p_fa_dec_tree_); dp(p_fa_prefill_); dp(p_fa_prefill_bk128_); dp(p_fa_prefill_bk128_r10_); dp(p_fa_prefill_gqa30_); dp(p_fa_prefill_skv_); dp(p_fa_prefill_skv_red_);
+        dp(p_fa_prep_); dp(p_fa_dec_); dp(p_fa_dec_skv_); dp(p_fa_prep_tree_); dp(p_fa_dec_tree_); dp(p_fa_prefill_); dp(p_fa_prefill_bk128_); dp(p_fa_prefill_bk128_r10_); dp(p_fa_prefill_gqa30_); dp(p_fa_prefill_skv_); dp(p_fa_prefill_skv_red_);
         dp(p_lr_keynorm_); dp(p_lr_q1_); dp(p_lr_route_);
         dp(p_df_concat5_); dp(p_df_concat5_gather_); dp(p_df_conv_prep_); dp(p_df_conv_fin_);
         dp(p_df_qk_prep_); dp(p_df_v_ring_); dp(p_df_k_scatter_); dp(p_df_v_scatter_); dp(p_df_sdpa_);
@@ -158,7 +160,7 @@ public:
     }
 
     bool init(const std::string& model_dir, const std::string& metallib_path,
-              const std::string& dflash_dir = "", uint32_t max_ctx = 32768, uint32_t num_slots = MAX_SLOTS) {
+              const std::string& dflash_dir = "", uint32_t max_ctx = 262144, uint32_t num_slots = MAX_SLOTS) {
         mm_set_qos_interactive();
         auto t0 = std::chrono::steady_clock::now();
         max_ctx_ = max_ctx;
@@ -238,6 +240,7 @@ public:
             {&p_gdn_conv_commit_, "gdn_conv_commit_prefix"},
             {&p_fa_prep_, "fa_qkv_norm_rope_kv_write"},
             {&p_fa_dec_, "fa_gqa_decode_sdpa_gate"},
+            {&p_fa_dec_skv_, "fa_gqa_decode_splitkv"},
             {&p_fa_prep_tree_, "fa_qkv_norm_rope_kv_write_tree"},
             {&p_fa_dec_tree_, "fa_gqa_decode_sdpa_gate_tree"},
             {&p_fa_prefill_, "fa_gqa_prefill_nax_gate"},
@@ -297,11 +300,20 @@ public:
         double rt_overlap_s = 0.0;
         auto alloc_and_commit_runtime = [&]() {
             auto tr0 = std::chrono::steady_clock::now();
-            // Move 37 R10: Elastic Contiguous Global KV Pool (NUM_KV_BLOCKS=64 x 4K = 262,144 tokens = 24.0 GiB lazy vs 96.0 GiB!)
-            // + Lazy Dual-Die GPU-Zeroed GDN & DFlash2 rings (every active slot GPU-striped by zero_buf_u4 on first use!)
-            // Working-Set Safety Cap (92% of maxRecommendedWorkingSetSize): full 64 slots on 512 GiB M5 Ultra, ~42 on 128 GiB M5 Max!
-            total_kv_tok_ = NUM_KV_BLOCKS * KV_BLOCK_TOK;
-            const size_t fa_pool_bytes = (size_t)SabiConfig::NUM_FA_VISITS * 2ull * SabiConfig::FA_KV_HEADS * total_kv_tok_ * SabiConfig::FA_HEAD_DIM * 2ull;
+            // Elastic Contiguous Global KV Pool (4K-token blocks, lazy-faulted -> 0 GiB cold RSS at boot!):
+            //   - 384 MiB per 4K block across 24 virtual FA visits (K+V, 4 KV heads, HD=256, BF16)
+            //   - At max_ctx=262,144 on 512 GiB M5 Ultra: 128 x 4K = 524,288 tokens (48.0 GiB lazy) ->
+            //     full 256K request + 63 concurrent short slots (or 2x simultaneous 256K!) with 0 MB swap!
+            //   - On <=128 GiB Macs, auto-trims pool to 64 blocks (24.0 GiB lazy) before trimming slots.
+            uint32_t min_ctx_blocks = std::clamp((max_ctx_ + KV_BLOCK_TOK - 1u) / KV_BLOCK_TOK, 1u, MAX_KV_BLOCKS);
+            uint32_t want_blocks = (max_ctx_ <= 32768u) ? NUM_KV_BLOCKS : std::min(MAX_KV_BLOCKS, std::max(NUM_KV_BLOCKS, min_ctx_blocks * 2u));
+            if (const char* ekv = std::getenv("SABI_KV_POOL_TOK")) {
+                uint32_t req_tok = (uint32_t)std::strtoul(ekv, nullptr, 10);
+                if (req_tok >= KV_BLOCK_TOK) {
+                    want_blocks = std::clamp((req_tok + KV_BLOCK_TOK - 1u) / KV_BLOCK_TOK, min_ctx_blocks, MAX_KV_BLOCKS);
+                }
+            }
+            const size_t fa_bytes_per_block = (size_t)SabiConfig::NUM_FA_VISITS * 2ull * SabiConfig::FA_KV_HEADS * KV_BLOCK_TOK * SabiConfig::FA_HEAD_DIM * 2ull;
             const size_t gdn_per_slot = (size_t)SabiConfig::NUM_GDN_VISITS * 2ull * ((size_t)SabiConfig::GDN_V_HEADS * 128u * 128u * 4ull + 3ull * SabiConfig::GDN_CONV_DIM * 2ull);
             const size_t df_kv_per_slot = has_dflash ? ((size_t)SabiConfig::DF_LAYERS * 2ull * DF_RING * SabiConfig::DF_KV_HEADS * SabiConfig::DF_HEAD_DIM * 2ull) : 0ull;
             const size_t state_per_slot = gdn_per_slot + df_kv_per_slot;
@@ -309,16 +321,28 @@ public:
             const size_t s_overhead_est = (3200ull << 20);
             if (di.max_recommended_working_set_size > 0 && state_per_slot > 0) {
                 size_t safe_ws = (size_t)((double)di.max_recommended_working_set_size * 0.92);
-                size_t fixed = w_slabs + fa_pool_bytes + s_overhead_est + (512ull << 20);
+                size_t base_fixed = w_slabs + s_overhead_est + (512ull << 20);
+                // Preserve headroom for >=8 slots before keeping 2x KV pool blocks on smaller Macs
+                size_t min_slots_reserve = (size_t)std::min(num_slots_, 8u) * state_per_slot;
+                if (want_blocks > min_ctx_blocks && base_fixed + (size_t)want_blocks * fa_bytes_per_block + min_slots_reserve > safe_ws) {
+                    size_t avail_fa = (safe_ws > base_fixed + min_slots_reserve) ? (safe_ws - base_fixed - min_slots_reserve) : 0ull;
+                    uint32_t fit_blocks = (uint32_t)(avail_fa / fa_bytes_per_block);
+                    want_blocks = std::clamp(fit_blocks, min_ctx_blocks, want_blocks);
+                }
+                size_t fixed = base_fixed + (size_t)want_blocks * fa_bytes_per_block;
                 uint32_t max_safe = (safe_ws > fixed) ? (uint32_t)((safe_ws - fixed) / state_per_slot) : 1u;
                 if (max_safe < 1u) max_safe = 1u;
                 if (num_slots_ > max_safe) {
                     fprintf(stderr, "[sabi] Auto-capped slots %u -> %u to stay within 92%% of %.2f GiB Metal working set (elastic_kv=%uK)\n",
                             num_slots_, max_safe,
-                            (double)di.max_recommended_working_set_size / (1024.0 * 1024.0 * 1024.0), total_kv_tok_ >> 10);
+                            (double)di.max_recommended_working_set_size / (1024.0 * 1024.0 * 1024.0), (want_blocks * KV_BLOCK_TOK) >> 10);
                     num_slots_ = max_safe;
                 }
             }
+            num_kv_blocks_ = want_blocks;
+            total_kv_tok_ = num_kv_blocks_ * KV_BLOCK_TOK;
+            if (max_ctx_ > total_kv_tok_) max_ctx_ = total_kv_tok_;
+            const size_t fa_pool_bytes = (size_t)num_kv_blocks_ * fa_bytes_per_block;
 
             bool eager_gdn = false;
             if (const char* eg = std::getenv("SABI_EAGER_GDN")) eager_gdn = (std::atoi(eg) != 0);
@@ -338,10 +362,10 @@ public:
             kv_arena_ = std::make_unique<MetalArena>(ctx_, MetalArena::SLAB_SIZE, kv_hint, false, false);
             s_arena_  = std::make_unique<MetalArena>(ctx_, is_ultra_ ? (4ull << 30) : (2ull << 30), s_hint, false, false);
             alloc_runtime_buffers(has_dflash);
-            // Default elastic KV layout (slot 0 gets full 32K [0..32768) for CLI/tests; http_server reassigns dynamically!)
+            // Default elastic KV layout (slot 0 gets full max_ctx for CLI/tests; http_server & c_api reassign dynamically!)
             for (uint32_t s = 0; s < MAX_SLOTS; ++s) {
                 slot_kv_base_[s] = (s == 0u) ? 0u : std::min(s * KV_BLOCK_TOK, total_kv_tok_ - KV_BLOCK_TOK);
-                slot_kv_cap_[s]  = (s == 0u) ? std::min(max_ctx_, 8u * KV_BLOCK_TOK) : KV_BLOCK_TOK;
+                slot_kv_cap_[s]  = (s == 0u) ? std::min(max_ctx_, total_kv_tok_) : KV_BLOCK_TOK;
             }
             kv_arena_->commit_lazy();
             s_arena_->commit_and_first_touch(p_first_touch_);
@@ -372,6 +396,10 @@ public:
         if (const char* et = std::getenv("SABI_DFLASH_TAU")) dflash_tau_ = std::strtof(et, nullptr);
         if (const char* ep = std::getenv("SABI_DF_TAP_PASS")) df_tap_pass_ = std::atoi(ep);
         if (const char* ed = std::getenv("SABI_NO_DFLASH")) if (std::atoi(ed) != 0) dflash_enabled_ = false;
+        if (const char* edm = std::getenv("SABI_DFLASH_MAX_CTX")) {
+            uint32_t v = (uint32_t)std::strtoul(edm, nullptr, 10);
+            if (v >= 2048u) dflash_max_ctx_ = v;
+        }
         if (const char* en = std::getenv("SABI_NAX_M8")) use_nax_m8_ = (std::atoi(en) != 0);
         if (const char* eb = std::getenv("SABI_MAX_TREE_BR")) max_tree_br_ = (uint32_t)std::max(1, std::min(4, std::atoi(eb)));
         if (const char* ng = std::getenv("SABI_NGRAM")) use_ngram_ = (std::atoi(ng) != 0);
@@ -385,17 +413,20 @@ public:
 
         auto t1 = std::chrono::steady_clock::now();
         size_t total_slabs = w_arena_->total_slab_bytes() + kv_arena_->total_slab_bytes() + s_arena_->total_slab_bytes();
-        fprintf(stderr, "[sabi] Ready in %.2fs (weights=%.2f GiB, runtime=%.2f GiB, residency=%.2f/%.2f GiB, dflash2=%s, tau=%.2f, tap_pass=%d, max_ctx=%u, slots=%u)\n",
+        fprintf(stderr, "[sabi] Ready in %.2fs (weights=%.2f GiB, runtime=%.2f GiB, residency=%.2f/%.2f GiB, dflash2=%s, tau=%.2f, tap_pass=%d, max_ctx=%u, kv_pool=%uK, prefix_cap=%u, slots=%u)\n",
                 std::chrono::duration<double>(t1 - t0).count(),
                 (double)w_arena_->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0),
                 (double)s_arena_->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0),
                 (double)total_slabs / (1024.0 * 1024.0 * 1024.0),
                 (double)di.max_recommended_working_set_size / (1024.0 * 1024.0 * 1024.0),
-                dflash_enabled() ? "ON" : "OFF", dflash_tau_, df_tap_pass_, max_ctx_, num_slots_);
+                dflash_enabled() ? "ON" : "OFF", dflash_tau_, df_tap_pass_, max_ctx_, total_kv_tok_ >> 10, prefix_cap_, num_slots_);
         return true;
     }
 
     uint32_t max_ctx() const { return max_ctx_; }
+    uint32_t dflash_max_ctx() const { return dflash_max_ctx_; }
+    uint32_t num_kv_blocks() const { return num_kv_blocks_; }
+    uint32_t total_kv_tok() const { return total_kv_tok_; }
     uint32_t slot_max_ctx(int slot) const {
         if (slot < 0 || slot >= (int)MAX_SLOTS) return max_ctx_;
         return std::min(max_ctx_, slot_kv_cap_[slot]);
@@ -408,6 +439,37 @@ public:
         }
         slot_kv_base_[slot] = base_tok;
         slot_kv_cap_[slot]  = cap_tok;
+    }
+    // Zero-copy in-place capacity extension when trailing elastic KV blocks are free
+    void extend_slot_kv_inplace(int slot, uint32_t new_cap_tok) {
+        if (slot < 0 || slot >= (int)MAX_SLOTS) return;
+        if (new_cap_tok > slot_kv_cap_[slot]) slot_kv_cap_[slot] = new_cap_tok;
+    }
+    // Fast GPU-DMA relocation of live FA KV rows [0..seq_len) into a larger non-overlapping contiguous run
+    void relocate_slot_kv(int slot, uint32_t new_base_tok, uint32_t new_cap_tok) {
+        if (slot < 0 || slot >= (int)MAX_SLOTS) return;
+        flush_slot_pending(slot);
+        uint32_t old_base = slot_kv_base_[slot];
+        uint32_t L = slot_seq_len_[slot];
+        if (L > 0u && new_base_tok != old_base) {
+            size_t head_bytes = (size_t)L * SabiConfig::FA_HEAD_DIM * 2;
+            mm_cmd_begin(ctx_);
+            mm_enc_begin(ctx_);
+            for (uint32_t v = 0; v < SabiConfig::NUM_FA_VISITS; ++v) {
+                for (uint32_t h = 0; h < SabiConfig::FA_KV_HEADS; ++h) {
+                    size_t src_off = ((size_t)h * total_kv_tok_ + (size_t)old_base) * SabiConfig::FA_HEAD_DIM * 2;
+                    size_t dst_off = ((size_t)h * total_kv_tok_ + (size_t)new_base_tok) * SabiConfig::FA_HEAD_DIM * 2;
+                    mm_enc_copy_buf(ctx_, fa_k_cache_[v].buf, fa_k_cache_[v].offset + src_off,
+                                    fa_k_cache_[v].buf, fa_k_cache_[v].offset + dst_off, head_bytes);
+                    mm_enc_copy_buf(ctx_, fa_v_cache_[v].buf, fa_v_cache_[v].offset + src_off,
+                                    fa_v_cache_[v].buf, fa_v_cache_[v].offset + dst_off, head_bytes);
+                }
+            }
+            mm_enc_end(ctx_);
+            mm_cmd_submit_and_wait(ctx_, nullptr);
+        }
+        slot_kv_base_[slot] = new_base_tok;
+        slot_kv_cap_[slot]  = new_cap_tok;
     }
     uint32_t num_slots() const { return num_slots_; }
     uint32_t prefill_chunk() const { return prefill_chunk_; }
@@ -761,7 +823,9 @@ public:
         }
 
         int single_slot_id = (B == 1u) ? slot_ids[0] : 0;
-        uint32_t single_pos = (B == 1u) ? slot_seq_len_[slot_ids[0]] : 0u;
+        uint32_t max_pos = 0u;
+        for (uint32_t i = 0; i < B; ++i) max_pos = std::max(max_pos, slot_seq_len_[slot_ids[i]]);
+        uint32_t single_pos = (B == 1u) ? slot_seq_len_[slot_ids[0]] : max_pos;
         uint32_t eff_topk = (gpu_topk_mode_ >= 1 && gpu_topk_K >= 1u && gpu_topk_K <= 64u) ? gpu_topk_K : 0u;
         mm_cmd_begin(ctx_);
         mm_enc_begin(ctx_);
@@ -782,7 +846,8 @@ public:
     int32_t prefill_slot_cached(
         int slot, const std::vector<int32_t>& prompt, bool init_dflash,
         float temp, int32_t top_k, float top_p, uint64_t& rng,
-        uint32_t* cached_out = nullptr, double* prefill_ms_out = nullptr
+        uint32_t* cached_out = nullptr, double* prefill_ms_out = nullptr,
+        const std::atomic<bool>* cancel_flag = nullptr
     ) {
         ensure_worker_qos();
         auto t0 = std::chrono::steady_clock::now();
@@ -868,26 +933,39 @@ public:
 
         // Move 37 R7+R8+R9: Checkpoint at exact <|im_end|> (248046) turn boundary + 128-aligned balanced chunks
         // + Fused Zero-Split Inline DFlash Ingest & Prefix Checkpoint + Skip lm_head on intermediate chunks!
+        // Only split for prefix snapshotting when the turn boundary actually fits within prefix_cap_!
         uint32_t snap_pos = 0u;
-        if (!exact_hit && N >= 256u) {
-            for (uint32_t i = N - 12u; i >= 128u; --i) {
+        if (!exact_hit && N >= 256u && prefix_cap_ >= 256u && N <= prefix_cap_ + 512u) {
+            uint32_t hi = std::min(N - 12u, prefix_cap_ - 1u);
+            for (uint32_t i = hi; i >= 128u; --i) {
                 if (prompt[i] == 248046) { snap_pos = i + 1u; break; }
             }
         }
-        // Move 37 R10: Zero-Split Inline Mid-Chunk GDN Prefix Checkpoint + MTL4 waitForEvent CB Chaining!
-        // Eliminates the ~100ms 30-tok tail weight pass after <|im_end|> by snapshotting GDN conv+SSM mid-chunk (~1.6ms)!
+        // Move 37 R10: Zero-Split Inline Mid-Chunk GDN Prefix Checkpoint + 2-Deep MTL4 waitForEvent CB Chaining
+        // + Adaptive pos-aware chunk cap (keeps every prefill CB ~1.0-1.3s all the way to 262K -> zero AGX Channel error 2!).
         uint32_t pf_res_topk = 0u;
-        uint64_t ring_tickets[4] = {};
+        uint64_t ring_tickets[2] = {};
         uint64_t prev_ticket = 0ull;
         uint32_t chunk_idx = 0u;
+        bool aborted = false;
         while (pos < N) {
+            if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+                aborted = true;
+                break;
+            }
+            uint32_t eff_cap = prefill_chunk_;
+            if (pos >= 196608u)      eff_cap = std::min(eff_cap, 384u);
+            else if (pos >= 114688u) eff_cap = std::min(eff_cap, 512u);
+            else if (pos >= 49152u)  eff_cap = std::min(eff_cap, 768u);
+            else if (pos >= 16384u)  eff_cap = std::min(eff_cap, 1280u);
+            else if (pos >= 4096u)   eff_cap = std::min(eff_cap, 1792u);
             bool can_fold_snap = (snap_pos >= 128u && snap_pos > pos && snap_pos < N && (N - snap_pos) <= 512u);
             uint32_t target_end = (snap_pos >= 128u && snap_pos > pos && !can_fold_snap) ? snap_pos : N;
             uint32_t rem = target_end - pos;
-            uint32_t chunk = std::min(prefill_chunk_, rem);
-            if (rem > prefill_chunk_ && rem <= 2u * prefill_chunk_) {
+            uint32_t chunk = std::min(eff_cap, rem);
+            if (rem > eff_cap && rem <= 2u * eff_cap) {
                 uint32_t half = (rem + 1u) >> 1;
-                chunk = std::min(prefill_chunk_, (half + 127u) & ~127u);
+                chunk = std::min(eff_cap, (half + 127u) & ~127u);
             }
             bool is_final_chunk = (pos + chunk == N);
             bool do_mid_snap = (can_fold_snap && is_final_chunk && snap_pos >= pos + 64u && snap_pos < pos + chunk && snap_pos > matched);
@@ -922,7 +1000,7 @@ public:
                 slot_tokens_[slot].assign(prompt.begin(), prompt.begin() + pos + chunk);
                 inl_snap = prepare_prefix_snapshot_slot(slot, false);
             }
-            uint32_t rslot = chunk_idx & 3u;
+            uint32_t rslot = chunk_idx & 1u;
             if (ring_tickets[rslot] > 0ull) {
                 mm_cmd_wait_event(ctx_, ring_tickets[rslot]);
                 ring_tickets[rslot] = 0ull;
@@ -963,17 +1041,23 @@ public:
         }
         if (prev_ticket > 0ull) {
             mm_cmd_wait_event(ctx_, prev_ticket);
-            first_argmax = static_cast<const int32_t*>(s_out_tok_.cpu_ptr)[0];
+            if (!aborted) first_argmax = static_cast<const int32_t*>(s_out_tok_.cpu_ptr)[0];
+        }
+        if (aborted) {
+            reset_slot(slot);
+            if (cached_out) *cached_out = matched;
+            if (prefill_ms_out) *prefill_ms_out = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            return 0;
         }
         slot_tokens_[slot] = prompt;
         slot_live_tokens_[slot] = prompt;
-        if (!exact_hit && N >= 128u && N <= std::min(max_ctx_, 18432u)) {
+        if (!exact_hit && N >= 128u && N <= prefix_cap_) {
             slot_last_argmax_[slot] = first_argmax;
             slot_last_logits_[slot].assign(last_logits(0), last_logits(0) + SabiConfig::VOCAB_SIZE);
         } else if (!exact_hit) {
             slot_last_logits_[slot].clear();
         }
-        pending_snap_slot_[slot] = (!exact_hit && N >= 128u);
+        pending_snap_slot_[slot] = (!exact_hit && N >= 128u && N <= prefix_cap_);
 
         int32_t tok = first_argmax;
         if (temp > 0.0f) {
@@ -1074,13 +1158,13 @@ public:
             slot_seq_len_[slot] = plen;
             slot_tokens_[slot] = pr;
             slot_live_tokens_[slot] = pr;
-            if (plen >= 128u && plen <= std::min(max_ctx_, 18432u)) {
+            if (plen >= 128u && plen <= prefix_cap_) {
                 slot_last_argmax_[slot] = argmax_p[i];
                 slot_last_logits_[slot].assign(last_logits(i), last_logits(i) + SabiConfig::VOCAB_SIZE);
             } else {
                 slot_last_logits_[slot].clear();
             }
-            pending_snap_slot_[slot] = (plen >= 128u);
+            pending_snap_slot_[slot] = (plen >= 128u && plen <= prefix_cap_);
             if (want_df) {
                 pending_df_row_off_[slot] = lay.off[i];
                 pending_df_pos_[slot] = 0u;
@@ -1341,7 +1425,8 @@ public:
         double   br_p_hit[4]    = {1.0, 0.0, 0.0, 0.0};
         double E_br[5] = {0.0, E1, E1, E1, E1};
         uint64_t br_rng = rng ^ 0xA5A5A5A55A5A5A5Aull;
-        uint32_t max_br = std::min(max_tree_br_, 4u);
+        // At >=32K context, 1-branch (B=8) hits the NAX Split-KV fast path (1x KV read vs 32x scalar tree SDPA -> ~2x faster!)
+        uint32_t max_br = (start >= 32768u) ? 1u : std::min(max_tree_br_, 4u);
 
         while (mat_br < max_br) {
             int best_i = -1;
@@ -1441,12 +1526,14 @@ public:
                 ema = 0.85 * old + 0.15 * c_obs;
             }
         };
-        if (n_br == 1u) {
-            clamp_ema(t_ver_1_ema_, ver_1_samples_, ver_ms, t_ver_2_ema_, t_ver_4_ema_, true);
-        } else if (n_br == 2u) {
-            clamp_ema(t_ver_2_ema_, ver_2_samples_, ver_ms, t_ver_1_ema_, t_ver_4_ema_, ver_1_samples_ == 0u);
-        } else {
-            clamp_ema(t_ver_4_ema_, ver_4_samples_, ver_ms, t_ver_1_ema_, t_ver_2_ema_, ver_1_samples_ == 0u && ver_2_samples_ == 0u);
+        if (start < 16384u) {
+            if (n_br == 1u) {
+                clamp_ema(t_ver_1_ema_, ver_1_samples_, ver_ms, t_ver_2_ema_, t_ver_4_ema_, true);
+            } else if (n_br == 2u) {
+                clamp_ema(t_ver_2_ema_, ver_2_samples_, ver_ms, t_ver_1_ema_, t_ver_4_ema_, ver_1_samples_ == 0u);
+            } else {
+                clamp_ema(t_ver_4_ema_, ver_4_samples_, ver_ms, t_ver_1_ema_, t_ver_2_ema_, ver_1_samples_ == 0u && ver_2_samples_ == 0u);
+            }
         }
 
         // 5. Exact Lossless Multi-Level Tree Verification (bit-identical greedy T=0 & exact Leviathan/Chen T>0!)
@@ -2876,7 +2963,10 @@ private:
             mm_enc_barrier(ctx_);
         } else {
             uint32_t vid = (pass_idx == 1) ? fa_vid_p1_[l] : fa_vid_p2_[l];
-            bool use_prefill_nax = (single_slot && B >= 16u);
+            // Short context (<16K): exact baseline dispatch (B>=16 -> NAX, B<16 -> decode SDPA).
+            // Long context (>=16K): B>=8 single-slot verify hits NAX Split-KV (shares K/V across 8 tokens!);
+            //                       B<=4 decode hits 16-way Split-KV decode SDPA (saturates all 80 M5 Ultra cores!).
+            bool use_prefill_nax = (single_slot && !tree_mode && (B >= 16u || (B >= 8u && (start_pos + B) >= 16384u)));
 
             // Fused qkv_proj [B, 14336]
             enc_bf16_linear(s_norm_.gpu_addr, L.fa.qkv_proj.gpu_addr, 0, s_proj_.gpu_addr,
@@ -2885,6 +2975,7 @@ private:
 
             bool use_skv = (use_prefill_nax && B <= 128u && (start_pos + B) >= 2048u);
             bool use_gqa30 = (use_prefill_nax && !use_skv && B >= 64u && fa_pf_mode_ != 0);
+            bool use_dec_skv = (!use_prefill_nax && !tree_mode && B <= 4u && start_pos >= 16384u);
             FaPrepParams fp{};
             fp.alt_mask = alt_mask;
             fp.B = B; fp.q_heads = SabiConfig::FA_Q_HEADS; fp.kv_heads = SabiConfig::FA_KV_HEADS;
@@ -2934,7 +3025,7 @@ private:
             ap.scale = 1.0f / std::sqrt((float)SabiConfig::FA_HEAD_DIM);
             std::memcpy(ap.slot_kv_base, slot_kv_base_, sizeof(slot_kv_base_));
             if (use_prefill_nax && B <= 128u && (start_pos + B) >= 2048u) {
-                constexpr uint32_t nk = 8u;
+                const uint32_t nk = ((start_pos + B) >= 32768u && B <= 64u) ? 16u : 8u;
                 FaAttnParams sap = ap;
                 sap.alt_mask = nk;
                 uint64_t sapa = mm_push_constants(ctx_, &sap, sizeof(sap));
@@ -2991,6 +3082,31 @@ private:
                 mm_argtable_set_addr(at_, 9, mm_push_constants(ctx_, &ap, sizeof(ap)));
                 mm_enc_set_argtable(ctx_, at_);
                 mm_enc_dispatch_tg(ctx_, SabiConfig::FA_Q_HEADS, B, 1, 256, 1, 1);
+            } else if (use_dec_skv) {
+                constexpr uint32_t nk = 16u;
+                FaAttnParams sap = ap;
+                sap.alt_mask = nk;
+                uint64_t sapa = mm_push_constants(ctx_, &sap, sizeof(sap));
+                mm_enc_set_pipeline(ctx_, p_fa_dec_skv_);
+                mm_argtable_set_addr(at_, 0, s_fa_q_.gpu_addr);
+                mm_argtable_set_addr(at_, 1, fa_k_cache_[vid].gpu_addr);
+                mm_argtable_set_addr(at_, 2, fa_v_cache_[vid].gpu_addr);
+                mm_argtable_set_addr(at_, 3, sl_addr);
+                mm_argtable_set_addr(at_, 4, ps_addr);
+                mm_argtable_set_addr(at_, 5, s_mlp_g_.gpu_addr);
+                mm_argtable_set_addr(at_, 6, s_mlp_u_.gpu_addr);
+                mm_argtable_set_addr(at_, 7, sapa);
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, SabiConfig::FA_Q_HEADS, B, nk, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+                mm_enc_set_pipeline(ctx_, p_fa_prefill_skv_red_);
+                mm_argtable_set_addr(at_, 0, s_mlp_g_.gpu_addr);
+                mm_argtable_set_addr(at_, 1, s_mlp_u_.gpu_addr);
+                mm_argtable_set_addr(at_, 2, s_fa_gate_.gpu_addr);
+                mm_argtable_set_addr(at_, 3, s_attn_out_.gpu_addr);
+                mm_argtable_set_addr(at_, 4, sapa);
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, SabiConfig::FA_Q_HEADS, B, 1, 128, 1, 1);
             } else {
                 mm_enc_set_pipeline(ctx_, p_fa_dec_);
                 mm_argtable_set_addr(at_, 0, s_fa_q_.gpu_addr);
@@ -3893,10 +4009,16 @@ private:
         mm_cmd_submit_and_wait(ctx_, nullptr);
     }
 
-    // Lazy GPU-Resident Prefix Pool (24 FA + 72 GDN + 5 DFlash2, capped at 18432 ctx -> 3.45 GiB total, mm_enc_copy_buf 1-3 ms!)
+    // Lazy GPU-Resident Prefix Pool (24 FA + 72 GDN + 5 DFlash2, default 32K cap lazy -> 0 GiB cold RSS!)
     void ensure_prefix_pool(bool has_dflash) {
         if (p_arena_) return;
-        prefix_cap_ = std::min(max_ctx_, 18432u);
+        uint32_t want_pcap = std::min(max_ctx_, 32768u);
+        if (const char* epc = std::getenv("SABI_PREFIX_CAP")) {
+            uint32_t v = (uint32_t)std::strtoul(epc, nullptr, 10);
+            want_pcap = std::min(max_ctx_, std::min(v, 65536u));
+        }
+        prefix_cap_ = want_pcap;
+        if (prefix_cap_ < 128u) return;
         size_t pf_fa_stride = (size_t)SabiConfig::FA_KV_HEADS * prefix_cap_ * SabiConfig::FA_HEAD_DIM;
         size_t per_slot = (size_t)SabiConfig::NUM_FA_VISITS * 2ull * pf_fa_stride * 2ull
                         + (size_t)SabiConfig::NUM_GDN_VISITS * ((size_t)gdn_conv_stride_ * 2ull + (size_t)gdn_ssm_stride_ * 4ull)
@@ -3926,8 +4048,7 @@ private:
 
     PrefixSlot* prepare_prefix_snapshot_slot(int slot, bool with_logits = false) {
         uint32_t len = slot_seq_len_[slot];
-        uint32_t cap = std::min(max_ctx_, 18432u);
-        if (len < 128 || len > cap) return nullptr;
+        if (prefix_cap_ < 128u || len < 128u || len > prefix_cap_) return nullptr;
         for (uint32_t pi = 0; pi < MAX_PREFIX_SLOTS; ++pi) {
             if (prefix_pool_[pi].allocated && prefix_pool_[pi].len == len && prefix_pool_[pi].tokens == slot_tokens_[slot]) {
                 prefix_pool_[pi].lru_seq = ++prefix_lru_clock_;
@@ -4074,9 +4195,11 @@ private:
     std::unique_ptr<MetalArena> p_arena_;
     SabiWeights weights_;
 
-    uint32_t max_ctx_ = 32768;
-    uint32_t total_kv_tok_ = 262144;
-    uint32_t prefix_cap_ = 16384;
+    uint32_t max_ctx_ = 262144;
+    uint32_t dflash_max_ctx_ = 262144;
+    uint32_t num_kv_blocks_ = MAX_KV_BLOCKS;
+    uint32_t total_kv_tok_ = 524288;
+    uint32_t prefix_cap_ = 32768;
     uint32_t num_slots_ = MAX_SLOTS;
     uint32_t prefill_chunk_ = PREFILL_CHUNK;
     uint32_t ver_b_cap_ = 32u;
@@ -4249,6 +4372,7 @@ private:
     MMPipeline* p_gdn_conv_commit_ = nullptr;
     MMPipeline* p_fa_prep_ = nullptr;
     MMPipeline* p_fa_dec_ = nullptr;
+    MMPipeline* p_fa_dec_skv_ = nullptr;
     MMPipeline* p_fa_prep_tree_ = nullptr;
     MMPipeline* p_fa_dec_tree_ = nullptr;
     MMPipeline* p_fa_prefill_ = nullptr;

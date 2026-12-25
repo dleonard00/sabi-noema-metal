@@ -3323,8 +3323,42 @@ kernel void gdn_norm_gate(
 
 // ============================================================================
 // 6. Full Attention (24 Q heads, 4 KV heads, HD=256, output gate=sigmoid, RoPE 64)
-//    Head-major KV cache: [MAX_SLOTS, 4, max_ctx, 256] for direct-device NAX FA2!
+//    Head-major KV cache: [4, total_kv_tok, 256] elastic contiguous pool!
 // ============================================================================
+
+// FP64-derived Q0.64 modular turns table for theta=10,000,000, D=128 (FA D=64 uses even indices fi<<1):
+// Exact (pos * inv_freq / (2*pi)) mod 1 via 64-bit integer wrap-around -> <5.4e-7 rad error up to 4B tokens,
+// 100% immune to -ffast-math / MTLMathModeFast and faster than metal::precise::pow!
+constant uint64_t ROPE_Q64_D128[64] = {
+    0x28BE60DB9391054Aull, 0x1FAC361D1E5FD64Bull, 0x189F0A3C85E17FF7ull, 0x1323C34B675727A0ull,
+    0x0EE0E780EE2A8099ull, 0x0B90E8B5343316D6ull, 0x08FDB50634AD64E9ull, 0x06FD4441D5B4A0B9ull,
+    0x056EE9CE86C0D77Bull, 0x04393F5357047639ull, 0x0348861DB6FF0BA2ull, 0x028D64D54FBFA933ull,
+    0x01FBECF10DBDD0DEull, 0x018AD7F3BEDE803Full, 0x0132F00521AB21DBull, 0x00EE9A400CFF3319ull,
+    0x00B97B348CBC83BDull, 0x00902FC88682A6C1ull, 0x007015EDF6892B10ull, 0x005721A84BD2189Bull,
+    0x0043BBA356E4AA55ull, 0x0034A73A6EC82995ull, 0x0028EE47DA8A4B27ull, 0x001FD172F01E681Full,
+    0x0018BBFCB87996FDull, 0x00133A43F2209BBCull, 0x000EF265A1EA1CBFull, 0x000B9E81D93D581Eull,
+    0x00090847242EA910ull, 0x0007057BE5E109BEull, 0x0005754D1A81587Full, 0x00043E368C4F6F2Full,
+    0x00034C6251ECF9E5ull, 0x000290650747E15Bull, 0x0001FE421C14F77Cull, 0x00018CA82B724F2Bull,
+    0x00013458E2F59024ull, 0x0000EFB2C673FBECull, 0x0000BA55468E04E5ull, 0x000090D94DB5A213ull,
+    0x00007099B56A9540ull, 0x00005788190ECFAFull, 0x0000440B458D556Aull, 0x000034E521F628DCull,
+    0x0000291E672B1BC5ull, 0x00001FF6DB8ADC47ull, 0x000018D9113CEEEDull, 0x00001350DF0DA61Aull,
+    0x00000F03F853D5B6ull, 0x00000BAC2AFA0D76ull, 0x00000912E5AFBD9Cull, 0x0000070DBD332C80ull,
+    0x0000057BB7E91A43ull, 0x00000443339BDB66ull, 0x00000350430FF7CBull, 0x0000029368C06ACAull,
+    0x000002009A05335Dull, 0x0000018E7A84ED96ull, 0x00000135C3690EC6ull, 0x000000F0CC96AB2Aull,
+    0x000000BB3058F1F0ull, 0x00000091839A32D3ull, 0x000000711E17CD67ull, 0x00000057EF024241ull,
+};
+
+inline float2 rope_cos_sin_q64(uint32_t pos, uint fi_d128, float rope_theta) {
+    float ang;
+    if (rope_theta == 10000000.0f) {
+        uint64_t phase_u64 = (uint64_t)pos * ROPE_Q64_D128[fi_d128];
+        float turns = (float)(uint32_t)(phase_u64 >> 32) * (1.0f / 4294967296.0f);
+        ang = turns * 6.2831853071795865f;
+    } else {
+        ang = (float)pos * metal::precise::pow(rope_theta, -(float)(2u * fi_d128) / 128.0f);
+    }
+    return float2(metal::precise::cos(ang), metal::precise::sin(ang));
+}
 
 struct FaPrepParams {
     uint64_t alt_mask;    // bit blk=0..63: 0=primary branch -> k_cache[slot], 1=alt branch -> tree_k[blk]
@@ -3368,8 +3402,8 @@ kernel void fa_qkv_norm_rope_kv_write(
         float ov = qn;
         if (tid < 64u) {
             uint fi = (tid < 32u) ? tid : (tid - 32u);
-            float ang = (float)pos * metal::precise::pow(p.rope_theta, -(float)(2u * fi) / 64.0f);
-            float c = metal::precise::cos(ang), s = metal::precise::sin(ang);
+            float2 cs = rope_cos_sin_q64(pos, fi << 1, p.rope_theta);
+            float c = cs.x, s = cs.y;
             float x0 = nbuf[fi], x1 = nbuf[fi + 32u];
             ov = (tid < 32u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
         }
@@ -3400,8 +3434,8 @@ kernel void fa_qkv_norm_rope_kv_write(
         float ov = kn;
         if (tid < 64u) {
             uint fi = (tid < 32u) ? tid : (tid - 32u);
-            float ang = (float)pos * metal::precise::pow(p.rope_theta, -(float)(2u * fi) / 64.0f);
-            float c = metal::precise::cos(ang), s = metal::precise::sin(ang);
+            float2 cs = rope_cos_sin_q64(pos, fi << 1, p.rope_theta);
+            float c = cs.x, s = cs.y;
             float x0 = nbuf[fi], x1 = nbuf[fi + 32u];
             ov = (tid < 32u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
         }
@@ -3526,8 +3560,8 @@ kernel void fa_qkv_norm_rope_kv_write_tree(
         float ov = qn;
         if (tid < 64u) {
             uint fi = (tid < 32u) ? tid : (tid - 32u);
-            float ang = (float)pos * metal::precise::pow(p.rope_theta, -(float)(2u * fi) / 64.0f);
-            float c = metal::precise::cos(ang), s = metal::precise::sin(ang);
+            float2 cs = rope_cos_sin_q64(pos, fi << 1, p.rope_theta);
+            float c = cs.x, s = cs.y;
             float x0 = nbuf[fi], x1 = nbuf[fi + 32u];
             ov = (tid < 32u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
         }
@@ -3547,8 +3581,8 @@ kernel void fa_qkv_norm_rope_kv_write_tree(
         float ov = kn;
         if (tid < 64u) {
             uint fi = (tid < 32u) ? tid : (tid - 32u);
-            float ang = (float)pos * metal::precise::pow(p.rope_theta, -(float)(2u * fi) / 64.0f);
-            float c = metal::precise::cos(ang), s = metal::precise::sin(ang);
+            float2 cs = rope_cos_sin_q64(pos, fi << 1, p.rope_theta);
+            float c = cs.x, s = cs.y;
             float x0 = nbuf[fi], x1 = nbuf[fi + 32u];
             ov = (tid < 32u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
         }
@@ -4449,8 +4483,8 @@ kernel void dflash2_qk_norm_rope(
     uint dst_r = p.write_kv ? (pos & (p.ring_cap - 1u)) : b;
     device bfloat* dst = out + ((uint64_t)dst_r * p.n_heads + h) * 128u;
     uint fi = (tid < 64u) ? tid : (tid - 64u);
-    float ang = (float)pos * metal::precise::pow(p.rope_theta, -(float)(2u * fi) / 128.0f);
-    float c = metal::precise::cos(ang), s = metal::precise::sin(ang);
+    float2 cs = rope_cos_sin_q64(pos, fi, p.rope_theta);
+    float c = cs.x, s = cs.y;
     float x0 = tmp[fi], x1 = tmp[fi + 64u];
     dst[tid] = (bfloat)((tid < 64u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s));
 }
@@ -4562,8 +4596,8 @@ kernel void dflash2_qk_norm_rope_batch(
     uint pos = pos_ids[b];
     device bfloat* dst = out + ((uint64_t)b * p.n_heads + h) * 128u;
     uint fi = (tid < 64u) ? tid : (tid - 64u);
-    float ang = (float)pos * metal::precise::pow(p.rope_theta, -(float)(2u * fi) / 128.0f);
-    float c = metal::precise::cos(ang), s = metal::precise::sin(ang);
+    float2 cs = rope_cos_sin_q64(pos, fi, p.rope_theta);
+    float c = cs.x, s = cs.y;
     float x0 = tmp[fi], x1 = tmp[fi + 64u];
     dst[tid] = (bfloat)((tid < 64u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s));
 }
@@ -4712,8 +4746,8 @@ kernel void dflash2_k_norm_rope_scatter(
     uint dst_r = pos & (p.ring_cap - 1u);
     device bfloat* dst = k_ring_all + (uint64_t)slot * p.kv_stride + ((uint64_t)dst_r * p.n_heads + h) * 128u;
     uint fi = (tid < 64u) ? tid : (tid - 64u);
-    float ang = (float)pos * metal::precise::pow(p.rope_theta, -(float)(2u * fi) / 128.0f);
-    float c = metal::precise::cos(ang), s = metal::precise::sin(ang);
+    float2 cs = rope_cos_sin_q64(pos, fi, p.rope_theta);
+    float c = cs.x, s = cs.y;
     float x0 = tmp[fi], x1 = tmp[fi + 64u];
     dst[tid] = (bfloat)((tid < 64u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s));
 }
@@ -5205,6 +5239,86 @@ kernel void fa_gqa_prefill_splitkv_reduce_gate(
     uint64_t off0 = ((uint64_t)b * p.q_heads + h) * 256u + tid;
     out[off0]        = (bfloat)(o0 * inv_l * sigmoid_f32((float)gate_in[off0]));
     out[off0 + 128u] = (bfloat)(o1 * inv_l * sigmoid_f32((float)gate_in[off0 + 128u]));
+}
+
+// Long-context Split-KV Decode SDPA for B=1..4 at kv_end >= 16384 (saturates all 80 cores on M5 Ultra!)
+// Outputs log2-domain (m, l) into part_ml and unnormalized FP32 sums into part_o for fa_gqa_prefill_splitkv_reduce_gate!
+// Grid = (24, B, NK), TG = (256)
+kernel void fa_gqa_decode_splitkv(
+    device const bfloat* q_in      [[buffer(0)]], // [B, 24, 256]
+    device const bfloat* k_cache   [[buffer(1)]], // [4, max_ctx, 256]
+    device const bfloat* v_cache   [[buffer(2)]], // [4, max_ctx, 256]
+    device const int32_t* slot_ids [[buffer(3)]],
+    device const uint32_t* pos_ids [[buffer(4)]],
+    device float* part_o           [[buffer(5)]], // [NK, B, 24, 256]
+    device float2* part_ml         [[buffer(6)]], // [NK, B, 24]
+    constant FaAttnParams& p       [[buffer(7)]],
+    uint3 tgid                     [[threadgroup_position_in_grid]],
+    uint sg                        [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]]
+) {
+    uint h = tgid.x, b = tgid.y, sp = tgid.z;
+    uint NK = (uint)p.alt_mask;
+    if (h >= p.q_heads || b >= p.B || sp >= NK) return;
+    uint kvh = h / (p.q_heads / p.kv_heads);
+    uint slot = (uint)slot_ids[b];
+    uint kv_end = pos_ids[b] + 1u;
+    uint chunk = (kv_end + NK - 1u) / NK;
+    uint kv_lo = sp * chunk;
+    uint kv_hi = min(kv_end, (sp + 1u) * chunk);
+
+    uint64_t ml_idx = ((uint64_t)sp * p.B + b) * p.q_heads + h;
+    if (kv_lo >= kv_hi) {
+        if (sg == 0u && lane == 0u) part_ml[ml_idx] = float2(-INFINITY, 0.0f);
+        return;
+    }
+
+    constexpr float LOG2E = 1.4426950408889634f;
+    float sc_l2 = p.scale * LOG2E;
+    device const bfloat4* qp = (device const bfloat4*)(q_in + ((uint64_t)b * p.q_heads + h) * 256u);
+    float4 q0 = float4(qp[lane * 2u + 0u]) * sc_l2;
+    float4 q1 = float4(qp[lane * 2u + 1u]) * sc_l2;
+
+    device const bfloat* kb = k_cache + ((uint64_t)kvh * p.max_ctx + (uint64_t)p.slot_kv_base[slot]) * 256u;
+    device const bfloat* vb = v_cache + ((uint64_t)kvh * p.max_ctx + (uint64_t)p.slot_kv_base[slot]) * 256u;
+
+    float m = -INFINITY, l = 0.0f;
+    float4 o0 = float4(0.0f), o1 = float4(0.0f);
+    for (uint pos = kv_lo + sg; pos < kv_hi; pos += 8u) {
+        device const bfloat4* kp = (device const bfloat4*)(kb + (uint64_t)pos * 256u);
+        float score = simd_sum(dot(q0, float4(kp[lane * 2u + 0u])) + dot(q1, float4(kp[lane * 2u + 1u])));
+        float mn = max(m, score);
+        float alpha = (m == -INFINITY) ? 0.0f : metal::fast::exp2(m - mn);
+        float beta = metal::fast::exp2(score - mn);
+        l = l * alpha + beta; m = mn;
+        device const bfloat4* vp = (device const bfloat4*)(vb + (uint64_t)pos * 256u);
+        o0 = fma(float4(vp[lane * 2u + 0u]), beta, o0 * alpha);
+        o1 = fma(float4(vp[lane * 2u + 1u]), beta, o1 * alpha);
+    }
+
+    threadgroup float tg_m[8], tg_l[8];
+    threadgroup float4 tg_o0[8][32], tg_o1[8][32];
+    if (lane == 0u) { tg_m[sg] = m; tg_l[sg] = l; }
+    tg_o0[sg][lane] = o0; tg_o1[sg][lane] = o1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float gm = -INFINITY;
+        for (uint s = 0u; s < 8u; ++s) gm = max(gm, tg_m[s]);
+        float gl = 0.0f;
+        float4 go0 = float4(0.0f), go1 = float4(0.0f);
+        for (uint s = 0u; s < 8u; ++s) {
+            if (tg_m[s] > -INFINITY) {
+                float w = metal::fast::exp2(tg_m[s] - gm);
+                gl += tg_l[s] * w;
+                go0 = fma(tg_o0[s][lane], w, go0);
+                go1 = fma(tg_o1[s][lane], w, go1);
+            }
+        }
+        uint64_t po = ml_idx * 256u;
+        ((device float4*)(part_o + po))[lane * 2u + 0u] = go0;
+        ((device float4*)(part_o + po))[lane * 2u + 1u] = go1;
+        if (lane == 0u) part_ml[ml_idx] = float2(gm, gl);
+    }
 }
 
 // Register-Shared R=4 Zero-Loop-Barrier fast::exp2 DFlash2 SDPA (Grid = (32, 2), TG = (256))

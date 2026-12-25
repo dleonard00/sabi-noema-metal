@@ -696,8 +696,8 @@ int mm_cmd_wait_ticket(MMContext* ctx, uint64_t ticket) {
     if (!ctx || ticket == 0) return -1;
     int slot = (int)(ticket - 1);
     if (slot < 0 || slot >= CMD_RING) return -1;
-    if (dispatch_semaphore_wait(ctx->slot_sems[slot], dispatch_time(DISPATCH_TIME_NOW, 60LL * NSEC_PER_SEC)) != 0) {
-        fprintf(stderr, "[metal] FATAL: GPU feedback wait timeout (60s) on slot=%d\n", slot);
+    if (dispatch_semaphore_wait(ctx->slot_sems[slot], dispatch_time(DISPATCH_TIME_NOW, 300LL * NSEC_PER_SEC)) != 0) {
+        fprintf(stderr, "[metal] FATAL: GPU feedback wait timeout (300s) on slot=%d\n", slot);
         return -1;
     }
     return 0;
@@ -733,8 +733,8 @@ int mm_cmd_wait_event(MMContext* ctx, uint64_t ticket) {
     uint64_t spin_start = monotonic_ns();
     while (ctx->event.signaledValue < ticket) {
         if ((monotonic_ns() - spin_start) > spin_ns) {
-            if (![ctx->event waitUntilSignaledValue:ticket timeoutMS:60000]) {
-                fprintf(stderr, "[metal] FATAL: MTLSharedEvent wait timeout (60s) ticket=%llu\n",
+            if (![ctx->event waitUntilSignaledValue:ticket timeoutMS:300000]) {
+                fprintf(stderr, "[metal] FATAL: MTLSharedEvent wait timeout (300s) ticket=%llu\n",
                         (unsigned long long)ticket);
                 return -1;
             }
@@ -772,8 +772,8 @@ int mm_cmd_submit_and_wait(MMContext* ctx, MMCommitTiming* timing) {
         uint64_t spin_start = monotonic_ns();
         while (ctx->event.signaledValue < target) {
             if ((monotonic_ns() - spin_start) > spin_ns) {
-                if (![ctx->event waitUntilSignaledValue:target timeoutMS:60000]) {
-                    fprintf(stderr, "[metal] FATAL: MTLSharedEvent wait timeout (60s)\n");
+                if (![ctx->event waitUntilSignaledValue:target timeoutMS:300000]) {
+                    fprintf(stderr, "[metal] FATAL: MTLSharedEvent wait timeout (300s)\n");
                     return -1;
                 }
                 break;
@@ -808,8 +808,8 @@ int mm_cmd_submit_and_wait(MMContext* ctx, MMCommitTiming* timing) {
         }];
         [ctx->queue commit:cbs count:1 options:opts];
         uint64_t t_after_sub = timing ? monotonic_ns() : 0;
-        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 60LL * NSEC_PER_SEC)) != 0) {
-            fprintf(stderr, "[metal] FATAL: Commit feedback wait timeout (60s)\n");
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 300LL * NSEC_PER_SEC)) != 0) {
+            fprintf(stderr, "[metal] FATAL: Commit feedback wait timeout (300s)\n");
             return -1;
         }
         if (timing) {

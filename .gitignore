@@ -6,6 +6,7 @@ build/
 *.o
 *.a
 *.so
+*.baseline
 
 # Python / uv environments
 .venv/
@@ -16,6 +17,7 @@ __pycache__/
 # Runtime logs, PIDs, caches & secrets
 logs/
 cache/
+scratch/
 *.log
 *.pid
 .env

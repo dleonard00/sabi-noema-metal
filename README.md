@@ -2,70 +2,63 @@
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
-A custom C++20 and Apple Metal 4.1 inference engine and OpenAI/Anthropic-compatible HTTP server for **[`sabicap/sabi-noema-1.5`](https://huggingface.co/sabicap/sabi-noema-1.5)**, built and optimized specifically for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**.
+A custom C++20 and Apple Metal 4.1 inference engine and OpenAI/Anthropic-compatible HTTP server for **[`sabicap/sabi-noema-1.5`](https://huggingface.co/sabicap/sabi-noema-1.5)** with full native **262,144-token (256K)** context, built and optimized specifically for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**.
 
-Because `sabi-noema-1.5` uses a recurrent **LoopRes** design—passing each token twice through its 24 core layers in full 16-bit brain-floating-point precision (**BF16**)—standard frameworks read 75.6 GB of weights for every single generated word and crawl along at 6.4–10.3 tokens per second. This engine pairs the untouched full-precision model with **[`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2)** (**DFlash2**, a lightweight companion draft model that guesses several upcoming tokens at once for the main model to verify in parallel) and custom Apple M5 matrix-acceleration shaders to achieve **6.1x faster** single-user generation than current `mlx-vlm` (**9.8x** vs earlier `mlx-vlm`) and **64 simultaneous users** at **2.8x** stock end-to-end throughput with 100% mathematically lossless output.
+Because `sabi-noema-1.5` uses a recurrent **LoopRes** design—passing each token twice through its core layers in full 16-bit brain-floating-point precision (**BF16**)—standard frameworks read 75.6 GB of weights for every single generated word and crawl along at 6.4–10.3 tokens per second. This engine pairs the untouched full-precision model with **[`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2)** (**DFlash2**, a lightweight companion draft model that proposes several upcoming tokens at once for the main model to verify in parallel) and custom Apple M5 matrix-acceleration shaders to achieve **6.1x faster** single-user generation than current `mlx-vlm` (**9.8x** vs earlier `mlx-vlm`), **64 simultaneous users**, and **100% lossless 256K long-context retrieval** with zero disk swap and zero GPU errors.
 
 ## Performance at a Glance
 
 ![sabi-noema-metal Performance Comparison](docs/performance.svg)
 
-All measurements were verified on a single Apple M5 Ultra Mac Studio (512 GB unified memory, 80-core GPU) with zero disk swap and zero GPU errors. Stock baselines below reflect current `mlx-vlm` (with earlier `mlx-vlm` figures noted where updated):
+All measurements were verified on a single Apple M5 Ultra Mac Studio (512 GB unified memory, 80-core GPU) with **0.00 MB** disk swap and **0 GPU errors**. Stock baselines below reflect current `mlx-vlm` (with earlier `mlx-vlm` figures noted where updated):
 
-| Benchmark | Stock Baseline (`mlx-vlm`) | `sabi-noema-metal` | Improvement |
+| Benchmark | Stock Baseline (`mlx-vlm`) | `sabi-noema-metal` (256K) | Improvement / Notes |
 | --- | ---: | ---: | --- |
-| **Single-User Speed (deterministic)** | 10.3 tokens/s *(6.4 earlier `mlx-vlm`)* | **62.9 tokens/s** median (**73.3** peak) | **6.1x faster** (**7.1x** peak; **9.8x** vs earlier) |
-| **Single-User Speed (creative, temp 0.6)** | 10.31 tokens/s | **62.6 tokens/s** median (**72.3** peak) | **6.1x faster** (**7.0x** peak) |
-| **Thinking Mode (step-by-step reasoning)** | 10.20 tokens/s | **70.8 tokens/s** | **6.9x faster** (100% lossless reasoning) |
+| **Single-User Speed (deterministic)** | 10.3 tokens/s *(6.4 earlier `mlx-vlm`)* | **62.9 tokens/s** median (**73.3** peak) | **6.1x faster** (**7.1x** peak; **100.0%** parity vs 32K engine) |
+| **Single-User Speed (creative, temp 0.6)** | 10.31 tokens/s | **62.6 tokens/s** median (**72.3** peak) | **6.1x faster** (**109.4%** median parity vs 32K engine) |
+| **Thinking Mode (step-by-step reasoning)** | 10.20 tokens/s | **70.8 tokens/s** | **6.9x faster** (toggleable via `enable_thinking`) |
 | **Code & File Editing (verbatim edits)** | 10.27 decode / 9.97 e2e | **364.5 tokens/s** decode (**278.1** end-to-end) | **35.5x faster** decode (**27.9x** end-to-end) |
-| **32 Simultaneous Users** | 157.6 e2e / 356.1 combined | **434.9 tokens/s** end-to-end (**654.3** combined) | **2.8x faster** e2e (**1.8x** combined) |
-| **64 Simultaneous Users** | 209.9 e2e / 652.2 combined | **592.4 tokens/s** end-to-end (**752.8** combined) | **2.8x faster** e2e (**+15%** combined) |
-| **4K Prompt Reading (cold / exact repeat)** | 1,943 tok/s / 2,245 ms *(no cache; 1,189 earlier)* | **1,455.6 tokens/s** / **2.5 ms** repeat | **898x faster** repeat (+22% cold vs earlier) |
-| **16K Prompt Reading (cold / shared prefix)** | 1,984 tok/s / 8,959 ms *(no cache)* | **1,377.0 tokens/s** / **109.7 ms** warm | **81.7x faster** warm prefix, 3/3 needle pass |
-| **Cold Startup / Peak Memory** | 2.49 s load | **4.26 s** (64 slots) / **~55.2 GB** RAM | **0 MB** swap, 100% lossless |
+| **32 Simultaneous Users** | 157.6 e2e / 356.1 combined | **434.9–633.9 tokens/s** agg (**654.3–763.7** sum) | **2.8x+ faster** e2e (**101.9%** parity vs 32K engine) |
+| **64 Simultaneous Users** | 209.9 e2e / 652.2 combined | **592.4–740.6 tokens/s** agg (**752.8–907.3** sum) | **2.8x+ faster** e2e (**101.0–103.5%** parity vs 32K engine) |
+| **4K Prompt Reading (cold / exact repeat)** | 1,943 tok/s / 2,245 ms *(no cache)* | **1,472 tokens/s** / **1.5 ms** repeat | **1,497x faster** repeat (**99.9%** parity vs 32K) |
+| **16K Prompt Reading (cold / shared prefix)** | 1,984 tok/s / 8,959 ms *(no cache)* | **1,361 tokens/s** / **2.9 ms** repeat | **101.0%** parity vs 32K, **0 AGX errors** |
+| **Full Native 256K Context (4K → 257,829)** | — | **8/8 NIAH PASS** (**486 tok/s** pf, **10.4 tok/s** dec @ 258K) | **171 ms** 64K Turn-2 live-slot reuse (**376x** faster) |
+| **Cold Startup / Peak Memory (256K)** | 2.49 s load | **3.84 s** / **55.2 GiB** RSS (**145.3 GiB** `phys_footprint`) | **0.00 MB** swap, 100% lossless |
 
-## Quality & Accuracy (gBench)
+### Verified Native 262,144-Token Needle-in-a-Haystack Ladder
 
-Evaluated live over HTTP on the local `gBench` suite (Dec 2026):
+| Prompt Length | Needle Depth | Prefill Speed (TTFT) | Decode Speed | Live Memory (`RSS` / `phys_footprint`) | Result |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| **4,038** | 50% | 1,472 tok/s (`2.74 s`, `1.5 ms` warm) | — | 55.2 / 145.3 GiB | **PASS** |
+| **16,362** | 50% | 1,361 tok/s (`12.02 s`, `2.9 ms` warm) | — | 55.2 / 145.3 GiB | **PASS** |
+| **65,480** | 50% | 1,017 tok/s (`64.36 s`; **`171 ms` Turn-2 reuse**) | 18.4 tok/s | 55.2 / 145.3 GiB | **PASS** |
+| **131,022** | 15% | 745 tok/s (`175.90 s`) | 15.0 tok/s | 55.2 / 145.3 GiB | **PASS** |
+| **199,901** | 50% | 570 tok/s (`350.50 s`) | 14.0 tok/s | 55.2 / 145.3 GiB | **PASS** |
+| **249,849** | 10% | 496 tok/s (`503.25 s`) | 12.3 tok/s | 55.2 / 145.3 GiB | **PASS** |
+| **257,829** | 85% | 486 tok/s (`530.36 s`) | 10.4 tok/s | 55.2 / 145.3 GiB | **PASS** |
 
-- **Tier 1 Golden Set:** **PASS 14/14** (100%)
-- **Tier 2 Evals (`--eval-limit 10`, 8/8 text suites):** **62.2%** raw overall | **62.2%** nuanced adjusted (+0.0)
-- **Standout Suites:** `gsm8k` **100.0%**, `seal_tools` **95.2%**, `amc_aime` **80.0%**, `mmlu_redux` **70.0%**
-- **API & Tool Calling:** Verified structured OpenAI `tool_calls` (streaming & non-streaming) and `role: "tool"` / chat-template round-trip handling.
+## Quality & Capability Parity
 
-## What This Engine Accomplishes
+- **gBench Evaluation:** Tier 1 Golden Set **14/14 PASS** (100%); Tier 2 Evals (`--eval-limit 10`, 8/8 text suites) **62.2%** (`gsm8k` **100.0%**, `seal_tools` **95.2%**, `amc_aime` **80.0%**, `mmlu_redux` **70.0%**).
+- **Full API Parity:** Verified OpenAI `/v1/chat/completions` (streaming & non-streaming structured `tool_calls`, reasoning toggle via `chat_template_kwargs.enable_thinking`), OpenAI `/v1/completions` (NS + SSE), Anthropic `/v1/messages` (NS + SSE with thinking blocks), 10-second SSE `: keepalive` heartbeats during long prefills, and clean HTTP `400` (`context_length_exceeded`) rejection above `262,144` tokens.
+- **Zero Short-Context Regression:** Paired A/B verification confirms `100.0%` c1 T=0 median (`100.6%` mean), `109.4%` c1 T=0.6 median, `98.1–101.9%` c4–c64 aggregate decode (`740.6 agg / 907.3 sum tok/s` at c64), and `99.9–101.0%` 4K/16K prefill retention relative to the 32K engine.
 
-- **Breaks the recurrent memory-bandwidth bottleneck:** Amortizes the 75.6 GB per-step weight read across up to 32 candidate tokens at once, lifting single-user speed from 10.3 tokens/s (6.4 on earlier `mlx-vlm`) to 62.9–73.3 tokens/s without altering a single weight in the full-precision model.
-- **Scales cleanly to 64 simultaneous users:** Serves 64 concurrent requests at **592.4 tokens/s** end-to-end (**559.1 tokens/s** under creative sampling) inside a flat **~55.2 GB** memory footprint.
-- **Instant repeat prompts and blazing code edits:** Replays repeated 4K and 16K prompts in under 3 ms, and accelerates verbatim code edits to **364.5 tokens/s** with zero quality loss.
-- **Native OpenAI and Anthropic server:** Runs a standalone C++20 HTTP server with streaming and non-streaming support for OpenAI `/v1/chat/completions`, `/v1/completions`, and Anthropic `/v1/messages` (including thinking blocks).
+## How It Works
 
-## How We Achieved These Improvements
-
-- **Custom Apple M5 Matrix-Acceleration Kernels:** Every linear projection and attention pass runs directly in hand-tuned **Metal 4.1** (Apple's latest GPU programming framework) shaders designed for the M5 Ultra's 80-core GPU and unified memory hierarchy. Weight tiles are swizzled to stay hot in Apple's large system cache across parallel token batches, keeping verification latency close to the raw memory-bandwidth floor.
-- **Adaptive Multi-Branch Speculative Decoding:** At startup, the companion DFlash2 drafter is compressed to compact 4-bit weights so it runs in a few milliseconds. During generation, an online statistical pruner dynamically chooses between 1, 2, and 4 speculative tree branches, while mathematically exact verification guarantees identical output distributions for both deterministic and creative sampling.
-- **Escalating Prompt-Lookup Decoding for Code Edits:** For refactoring and file-editing tasks, the engine scans the prompt for matching phrases and verifies up to 127 copied tokens in a single GPU pass. After an edit boundary, long phrase matches immediately re-engage full-speed verification, pushing verbatim edits past 360 tokens/s.
-- **Elastic Global Conversation Memory Pool:** Instead of reserving fixed 32K-token buffers per slot, the engine allocates an elastic pool of 4K-token contiguous blocks shared across all 64 slots. Idle memory stays unallocated until needed, shrinking GPU memory residency by over 57 GB while doubling slot capacity.
-- **Zero-Split Prefix Checkpointing and Instant Repeat Cache:** Long prompts capture reusable conversation-memory snapshots inline during normal reading without extra weight passes. Repeated prompts skip recomputation entirely for under-3 ms time to first token, and a fast two-level tokenizer cache speeds up shared-prefix edits by over 180x.
-- **Parallel Startup and Zero-Xcode Compilation:** Model weight loading, GPU memory setup, and multi-threaded shader compilation run concurrently so the full 64-slot server is ready in 4.26 seconds, with automatic runtime shader compilation even without a full Xcode install.
-
-## Development Methodology
-
-This engine was built and tuned with an AI coding assistant guided by **agent skills**—reusable Markdown playbooks that structure an AI assistant's workflow around disciplined measurement, verification, and problem-solving rather than trial-and-error edits:
-
-- **[Inference Optimisation Skill](https://github.com/sybil-solutions/inference-optimisation-skill):** Drives roofline-first performance modeling (calculating the hardware's theoretical memory and compute ceilings before writing code), capturing a strict stock baseline, running noise-controlled A/B experiments, and verifying mathematical accuracy and memory stability on every change.
-- **[Move 37 Skill](https://github.com/DannyMac180/skills/tree/main/move-37)** *(inspired by [Attention Heads](https://www.attentionheads.ai/move-37))*: Used whenever incremental kernel tuning hits a ceiling—stepping back to question baked-in assumptions and invent structural breakthroughs such as grafting a companion DFlash2 drafter onto LoopRes's second-pass hidden states, building an elastic 64-slot conversation memory pool, and fusing inline mid-chunk prefix checkpoints.
+- **Full Native 256K Elastic KV Pool & Q0.64 RoPE:** Because 72 of the 96 virtual LoopRes layers use fixed-size Gated DeltaNet recurrent state, only the 24 full-attention visits grow with sequence length (`96 KiB/token`, `24 GiB` at 256K). A lazy-faulted **524,288-token** (512K) global pool of 4K-token contiguous blocks supports a full 256K request alongside 63 concurrent short slots—or two simultaneous 256K requests—inside a flat `55.2 GiB` RSS / `145.3 GiB` `phys_footprint` with `0.00 MB` swap, in-place trailing growth, and GPU-DMA relocation. All rotary embeddings use an FP64-derived Q0.64 modular-turns table (`< 5.4e-7` rad error up to 256K+, immune to `-ffast-math`).
+- **Watchdog-Safe 2-Deep Adaptive Prefill:** Long Metal 4 command queues on M5 Ultra can hit macOS's AGX hardware event-wait watchdog (`AGX: Channel error 2`) when 4 heavy chunks sit queued behind each other. Switching to **2-deep double-buffered** command pipelining with **`pos`-aware 128-aligned chunk sizing** (`2560 → 1792 → 1280 → 768 → 512 → 384`) keeps every command buffer in the `1.0–1.45 s` sweet spot with **0.00 ms GPU bubbles** and **0 GPU errors** all the way from `4K` to `258K`.
+- **Long-Context Split-KV Decode & Custom M5 Matrix Kernels:** Short contexts (`< 16K`) keep the exact baseline low-latency dispatch; at `>= 16K`, decode (`B <= 4`) switches to a zero-extra-RSS 16-way Split-KV attention kernel (`fa_gqa_decode_splitkv`) and single-slot DFlash2 verification routes to NAX Split-KV to keep all 80 M5 Ultra GPU cores saturated.
+- **Adaptive Speculative Tree & Prompt-Lookup Decoding:** Compresses DFlash2 to 4-bit weights at boot for millisecond drafting with an online 1/2/4-branch statistical pruner and exact lossless verification, paired with escalating prompt-lookup decoding (up to 127 tokens per pass) for 360+ tok/s code edits.
+- **Inline Prefix Checkpointing, Live-Slot Reuse & Fast Boot:** Captures reusable conversation snapshots inline without extra weight passes (`1.5–2.9 ms` exact repeat), reuses live slot state across multi-turn conversations (`171 ms` 64K Turn-2 TTFT = **376x speedup**), bounds tokenizer LRU cache memory for repeated 256K prompts, and boots in **3.84 s** with zero-Xcode Metal 4.1 support.
 
 ## Getting Started
 
-### Hardware & Software Requirements
+### Requirements
 
-- **Mac:** Single **Apple M5 Ultra Mac Studio (512 GB unified memory)** with default macOS memory settings (no system tweaks required).
-- **OS & Tools:** **macOS 26.2+ / 27+**, Xcode Command Line Tools (`clang++` with C++20 and Metal 4.1 support), [`uv`](https://docs.astral.sh/uv/), and the Hugging Face CLI (`hf`).
+- **Hardware:** Apple M5 Ultra Mac Studio (512 GB unified memory recommended for full 64-slot 512K KV pool; automatically scales KV pool & slots on smaller Macs).
+- **Software:** **macOS 26.2+ / 27+**, Xcode Command Line Tools (`clang++` with C++20 and Metal 4.1 support), [`uv`](https://docs.astral.sh/uv/), and the Hugging Face CLI (`hf`).
 
 ### 1. Download Model Weights
-
-Download the full-precision target model (~51 GB) and the companion DFlash2 speculative drafter (~2.4 GB):
 
 ```bash
 hf download sabicap/sabi-noema-1.5 \
@@ -84,7 +77,7 @@ make -j8 metallib && make -j8 all
 # Set up the isolated Python environment used by the tokenizer helper
 uv sync
 
-# Start the server in the background (waits until /health is ready)
+# Start the server with default native 262,144 context (waits until /health is ready)
 MODEL_DIR="$HOME/models/sabicap/sabi-noema-1.5" \
 DRAFT_DIR="$HOME/models/incoai/Qwen3.8-27B-DFlash2" \
 ./start.sh start
@@ -94,6 +87,8 @@ DRAFT_DIR="$HOME/models/incoai/Qwen3.8-27B-DFlash2" \
 curl -s http://127.0.0.1:8110/health | python3 -m json.tool
 ./start.sh stop
 ```
+
+Optional tuning environment variables: `MAX_CTX` (default `262144`), `SABI_KV_POOL_TOK` (default `524288` on >=192 GB Macs), `SABI_PREFIX_CAP` (default `32768`), `SABI_DFLASH_MAX_CTX` (default `262144`), `SABI_SLOTS` (default `64`).
 
 ### 3. Quick API Test
 

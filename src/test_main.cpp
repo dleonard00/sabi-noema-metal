@@ -22,8 +22,10 @@ int main(int argc, char** argv) {
 
     uint32_t test_slots = 1u;
     if (const char* es = std::getenv("SABI_TEST_SLOTS")) test_slots = (uint32_t)std::max(1, std::atoi(es));
+    uint32_t test_max_ctx = 262144u;
+    if (const char* ec = std::getenv("SABI_MAX_CTX")) test_max_ctx = (uint32_t)std::max(4096, std::atoi(ec));
     sabi::SabiEngine eng;
-    if (!eng.init(model_dir, metallib, dflash_dir, 32768, test_slots)) return 1;
+    if (!eng.init(model_dir, metallib, dflash_dir, test_max_ctx, test_slots)) return 1;
 
     // Exact prompt_ids from Control 0 ("What is 17 * 23? Reply with just the number.")
     std::vector<int32_t> prompt = {

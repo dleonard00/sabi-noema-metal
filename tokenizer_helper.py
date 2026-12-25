@@ -45,11 +45,39 @@ def main():
     pref_cache: OrderedDict[str, list[int]] = OrderedDict()
     lcp_cache: list[tuple[str, list[int], list[int]]] = []
     MAX_CACHE = 64
+    MAX_CACHE_CHARS = 16_000_000
+    MAX_LCP_CHARS = 2_000_000
+    full_chars = 0
+    pref_chars = 0
+    lcp_chars = 0
+
+    def put_full(k: str, v: list[int]) -> None:
+        nonlocal full_chars
+        if k in full_cache:
+            full_cache.move_to_end(k)
+            return
+        full_cache[k] = v
+        full_chars += len(k)
+        while len(full_cache) > MAX_CACHE or (len(full_cache) > 1 and full_chars > MAX_CACHE_CHARS):
+            old_k, _ = full_cache.popitem(last=False)
+            full_chars -= len(old_k)
+
+    def put_pref(k: str, v: list[int]) -> None:
+        nonlocal pref_chars
+        if k in pref_cache:
+            pref_cache.move_to_end(k)
+            return
+        pref_cache[k] = v
+        pref_chars += len(k)
+        while len(pref_cache) > MAX_CACHE or (len(pref_cache) > 1 and pref_chars > MAX_CACHE_CHARS):
+            old_k, _ = pref_cache.popitem(last=False)
+            pref_chars -= len(old_k)
 
     def raw_encode(s: str) -> list[int]:
         return tok.encode(s, add_special_tokens=False).ids
 
     def encode_cached(rendered: str) -> list[int]:
+        nonlocal lcp_chars
         # Level 0: Exact full-prompt LRU
         hit = full_cache.get(rendered)
         if hit is not None:
@@ -86,9 +114,7 @@ def main():
                     ids = p_ids + raw_encode(sfx)
                 else:
                     p_ids = raw_encode(pfx)
-                    pref_cache[pfx] = p_ids
-                    if len(pref_cache) > MAX_CACHE:
-                        pref_cache.popitem(last=False)
+                    put_pref(pfx, p_ids)
                     ids = p_ids + raw_encode(sfx)
 
         # Level 3: Offset-mapped single-newline LCP prefix cache (for single-turn code edits without \n\n!)
@@ -123,19 +149,19 @@ def main():
                     cut = pt.rfind("\n", 0, cut - 1) + 1
 
         if ids is None:
-            if len(rendered) >= 1024:
+            if 1024 <= len(rendered) <= 262144:
                 enc = tok.encode(rendered, add_special_tokens=False)
                 ids = enc.ids
                 ends = [o[1] for o in enc.offsets]
                 lcp_cache.append((rendered, ids, ends))
-                if len(lcp_cache) > 8:
-                    lcp_cache.pop(0)
+                lcp_chars += len(rendered)
+                while len(lcp_cache) > 8 or (len(lcp_cache) > 1 and lcp_chars > MAX_LCP_CHARS):
+                    old_pt, _, _ = lcp_cache.pop(0)
+                    lcp_chars -= len(old_pt)
             else:
                 ids = raw_encode(rendered)
 
-        full_cache[rendered] = ids
-        if len(full_cache) > MAX_CACHE:
-            full_cache.popitem(last=False)
+        put_full(rendered, ids)
         return ids
 
     sys.stdout.write("READY\n")

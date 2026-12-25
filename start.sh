@@ -9,7 +9,7 @@ if [[ -f "$DIR/.env" ]]; then set -a; source "$DIR/.env"; set +a; fi
 
 HOST="${SABI_HOST:-${HOST:-0.0.0.0}}"
 PORT="${SABI_PORT:-${PORT:-8110}}"
-MAX_CTX="${SABI_MAX_CTX:-${MAX_CTX:-32768}}"
+MAX_CTX="${SABI_MAX_CTX:-${MAX_CTX:-262144}}"
 MODEL_NAME="${SABI_MODEL_NAME:-${MODEL_NAME:-sabi-noema-1.5}}"
 detect_dir() {
   for p in "$@"; do
@@ -46,7 +46,10 @@ Environment variables:
   DRAFT_DIR / SABI_DFLASH_DIR   DFlash2 drafter directory (default: \$HOME/models/incoai/Qwen3.8-27B-DFlash2)
   HOST / SABI_HOST              Bind host (default: 0.0.0.0)
   PORT / SABI_PORT              Bind port (default: 8110)
-  MAX_CTX / SABI_MAX_CTX        Max context per slot (default: 32768)
+  MAX_CTX / SABI_MAX_CTX        Max context per slot (default: 262144)
+  SABI_KV_POOL_TOK              Elastic global FA KV token pool (default: 524288 on >=192 GiB Mac, 262144 otherwise)
+  SABI_PREFIX_CAP               Prefix-cache snapshot cap tokens (default: min(MAX_CTX, 32768))
+  SABI_DFLASH_MAX_CTX           Max context for DFlash2 speculation (default: 262144)
   SABI_SLOTS                    Concurrent request slots 1..64 (default: 64; auto-capped to 92% Metal WS)
   SABI_FA_PF_MODE               FA prefill kernel 0=nax_gate (default), 1=gqa30_bk64_2b
   SABI_MAX_TREE_BR              Max speculative tree branches 1..4 (default: 4)

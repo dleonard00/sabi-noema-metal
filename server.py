@@ -30,7 +30,7 @@ TOK_THINK_CLOSE = 248069
 
 class SabiMetalLib:
     def __init__(self, dylib_path: str, model_dir: str, metallib_path: str,
-                 dflash_dir: str = "", max_ctx: int = 32768):
+                 dflash_dir: str = "", max_ctx: int = 262144):
         self.lib = ctypes.CDLL(dylib_path)
 
         self.lib.sabi_create.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
@@ -537,7 +537,7 @@ def main():
     p.add_argument("--port", type=int, default=int(os.environ.get("SABI_PORT", os.environ.get("PORT", "8110"))), help="Bind port (default: 8110, env: PORT or SABI_PORT)")
     p.add_argument("--model-dir", default=default_model_dir, help="Path to target model weights (env: MODEL_DIR or SABI_MODEL_DIR)")
     p.add_argument("--dflash-dir", default=default_dflash_dir, help="Path to DFlash2 drafter weights; empty string disables DFlash2 (env: DRAFT_DIR or SABI_DFLASH_DIR)")
-    p.add_argument("--max-ctx", type=int, default=int(os.environ.get("SABI_MAX_CTX", os.environ.get("MAX_CTX", "32768"))), help="Max context length per slot (default: 32768, env: MAX_CTX or SABI_MAX_CTX)")
+    p.add_argument("--max-ctx", type=int, default=int(os.environ.get("SABI_MAX_CTX", os.environ.get("MAX_CTX", "262144"))), help="Max context length per slot (default: 262144, env: MAX_CTX or SABI_MAX_CTX)")
     p.add_argument("--model-name", default=os.environ.get("SABI_MODEL_NAME", "sabi-noema-1.5"), help="Reported OpenAI/Anthropic model ID (default: sabi-noema-1.5)")
     args = p.parse_args()
 

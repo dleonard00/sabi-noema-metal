@@ -20,6 +20,102 @@ struct SlotRuntime {
 struct SabiHandle {
     sabi::SabiEngine eng;
     SlotRuntime rt[sabi::SabiEngine::MAX_SLOTS];
+    uint32_t num_kv_blocks = sabi::SabiEngine::NUM_KV_BLOCKS;
+    uint8_t  kv_blk_used[sabi::SabiEngine::MAX_KV_BLOCKS] = {};
+    int      slot_kv_blk[sabi::SabiEngine::MAX_SLOTS];
+    uint32_t slot_kv_span[sabi::SabiEngine::MAX_SLOTS] = {};
+
+    SabiHandle() {
+        for (uint32_t i = 0; i < sabi::SabiEngine::MAX_SLOTS; ++i) slot_kv_blk[i] = -1;
+    }
+
+    uint32_t max_slot_span() const {
+        uint32_t m = (eng.max_ctx() + sabi::SabiEngine::KV_BLOCK_TOK - 1u) / sabi::SabiEngine::KV_BLOCK_TOK;
+        return std::max(1u, std::min(m, num_kv_blocks));
+    }
+
+    int find_free_run(uint32_t span) const {
+        if (span == 0u || span > num_kv_blocks) return -1;
+        uint32_t run = 0u;
+        for (uint32_t b = 0; b < num_kv_blocks; ++b) {
+            if (!kv_blk_used[b]) {
+                if (++run == span) return (int)(b + 1u - span);
+            } else {
+                run = 0u;
+            }
+        }
+        return -1;
+    }
+
+    void free_slot_kv(int slot) {
+        if (slot_kv_blk[slot] >= 0) {
+            uint32_t b0 = (uint32_t)slot_kv_blk[slot];
+            for (uint32_t k = 0; k < slot_kv_span[slot] && b0 + k < num_kv_blocks; ++k) {
+                kv_blk_used[b0 + k] = 0u;
+            }
+            slot_kv_blk[slot] = -1;
+            slot_kv_span[slot] = 0u;
+        }
+    }
+
+    bool alloc_slot_kv(int slot, uint32_t need_toks) {
+        uint32_t mspan = max_slot_span();
+        uint32_t min_span = std::max(1u, (need_toks + sabi::SabiEngine::KV_BLOCK_TOK - 1u) / sabi::SabiEngine::KV_BLOCK_TOK);
+        if (min_span > mspan) return false;
+        uint32_t want_span = std::min(mspan, min_span + 1u);
+
+        // Reuse current block run if already allocated and large enough
+        if (slot_kv_blk[slot] >= 0 && slot_kv_span[slot] >= min_span) {
+            return true;
+        }
+        free_slot_kv(slot);
+        int base = -1;
+        uint32_t chosen = want_span;
+        while (chosen >= min_span) {
+            base = find_free_run(chosen);
+            if (base >= 0) break;
+            if (chosen == min_span) break;
+            --chosen;
+        }
+        if (base < 0) return false;
+        for (uint32_t k = 0; k < chosen; ++k) kv_blk_used[(uint32_t)base + k] = 1u;
+        slot_kv_blk[slot] = base;
+        slot_kv_span[slot] = chosen;
+        eng.set_slot_kv(slot, (uint32_t)base * sabi::SabiEngine::KV_BLOCK_TOK, chosen * sabi::SabiEngine::KV_BLOCK_TOK, true);
+        return true;
+    }
+
+    bool grow_slot_kv(int slot, uint32_t add_blocks = 2u) {
+        if (slot_kv_blk[slot] < 0) return false;
+        uint32_t cur_b = (uint32_t)slot_kv_blk[slot];
+        uint32_t cur_s = slot_kv_span[slot];
+        uint32_t mspan = max_slot_span();
+        if (cur_s >= mspan) return false;
+        uint32_t want_add = std::min(add_blocks, mspan - cur_s);
+        uint32_t avail = 0u;
+        while (avail < want_add && (cur_b + cur_s + avail) < num_kv_blocks && !kv_blk_used[cur_b + cur_s + avail]) {
+            ++avail;
+        }
+        if (avail > 0u) {
+            for (uint32_t k = 0; k < avail; ++k) kv_blk_used[cur_b + cur_s + k] = 1u;
+            slot_kv_span[slot] = cur_s + avail;
+            eng.extend_slot_kv_inplace(slot, slot_kv_span[slot] * sabi::SabiEngine::KV_BLOCK_TOK);
+            return true;
+        }
+        for (uint32_t add = want_add; add >= 1u; --add) {
+            uint32_t new_s = cur_s + add;
+            int nb = find_free_run(new_s);
+            if (nb >= 0) {
+                for (uint32_t k = 0; k < new_s; ++k) kv_blk_used[(uint32_t)nb + k] = 1u;
+                eng.relocate_slot_kv(slot, (uint32_t)nb * sabi::SabiEngine::KV_BLOCK_TOK, new_s * sabi::SabiEngine::KV_BLOCK_TOK);
+                for (uint32_t k = 0; k < cur_s; ++k) kv_blk_used[cur_b + k] = 0u;
+                slot_kv_blk[slot] = nb;
+                slot_kv_span[slot] = new_s;
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 } // namespace
@@ -33,6 +129,7 @@ void* sabi_create(const char* model_dir, const char* metallib_path, const char* 
         delete h;
         return nullptr;
     }
+    h->num_kv_blocks = h->eng.num_kv_blocks();
     return h;
 }
 
@@ -50,6 +147,7 @@ int32_t sabi_slot_prefill(
     if (!handle || slot < 0 || slot >= (int32_t)sabi::SabiEngine::MAX_SLOTS || prompt_len == 0) return -1;
     auto* h = static_cast<SabiHandle*>(handle);
     if (prompt_len >= h->eng.max_ctx()) return -2;
+    if (!h->alloc_slot_kv(slot, prompt_len + 64u)) return -4;
 
     auto& r = h->rt[slot];
     r.active = true; r.temp = temp; r.top_k = top_k; r.top_p = top_p;
@@ -75,7 +173,9 @@ void sabi_slot_save_prefix(void* handle, int32_t slot) {
 
 void sabi_slot_release(void* handle, int32_t slot) {
     if (!handle || slot < 0 || slot >= (int32_t)sabi::SabiEngine::MAX_SLOTS) return;
-    static_cast<SabiHandle*>(handle)->rt[slot].active = false;
+    auto* h = static_cast<SabiHandle*>(handle);
+    h->rt[slot].active = false;
+    h->free_slot_kv(slot);
 }
 
 int32_t sabi_step_c1(void* handle, int32_t slot, int32_t rem_tokens,
@@ -87,10 +187,16 @@ int32_t sabi_step_c1(void* handle, int32_t slot, int32_t rem_tokens,
     *emitted_cnt_out = 0;
     if (rem_tokens <= 0) return 0;
 
-    uint32_t room = (eng.seq_len(slot) + 1u < eng.max_ctx()) ? (eng.max_ctx() - eng.seq_len(slot) - 1u) : 0u;
+    uint32_t scap = eng.slot_max_ctx(slot);
+    uint32_t slen = eng.seq_len(slot);
+    if (slen + 16u >= scap && scap < eng.max_ctx()) {
+        h->grow_slot_kv(slot, 2u);
+        scap = eng.slot_max_ctx(slot);
+    }
+    uint32_t room = (slen + 1u < scap) ? (scap - slen - 1u) : 0u;
     if (room == 0u) return -3;
 
-    if (eng.dflash_enabled() && rem_tokens >= 2 && room >= 10u) {
+    if (eng.dflash_enabled() && rem_tokens >= 2 && room >= 10u && slen + 16u < eng.dflash_max_ctx()) {
         std::vector<int32_t> em;
         em.reserve(16);
         int32_t bonus = eng.dflash2_step_slot(slot, r.cur_tok, r.temp, r.top_k, r.top_p, r.rng, em, (uint32_t)std::min(rem_tokens, 16));
@@ -131,9 +237,14 @@ int32_t sabi_step_batch(void* handle, const int32_t* slot_ids, int32_t B,
     for (int i = 0; i < B; ++i) {
         int s = slot_ids[i];
         if (s < 0 || s >= (int32_t)sabi::SabiEngine::MAX_SLOTS) return -1;
+        uint32_t scap = eng.slot_max_ctx(s);
         uint32_t slen = eng.seq_len(s);
-        if (slen + 1u >= eng.max_ctx()) return -3;
-        if (slen + 10u >= eng.max_ctx()) all_df_room = false;
+        if (slen + 16u >= scap && scap < eng.max_ctx()) {
+            h->grow_slot_kv(s, 2u);
+            scap = eng.slot_max_ctx(s);
+        }
+        if (slen + 1u >= scap) return -3;
+        if (slen + 10u >= scap || slen + 16u >= eng.dflash_max_ctx()) all_df_room = false;
         anchors[i] = h->rt[s].cur_tok;
         temps[i]   = h->rt[s].temp;
         top_ks[i]  = h->rt[s].top_k;
